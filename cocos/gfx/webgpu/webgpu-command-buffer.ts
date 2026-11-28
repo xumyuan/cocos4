@@ -78,6 +78,7 @@ import { WebGPUPipelineLayout } from './webgpu-pipeline-layout';
 import { error, errorID } from '../../core';
 import { getShaderDynamicOffsets } from './webgpu-shader-layout';
 import { WebGPUDescriptorSetLayout } from './webgpu-descriptor-set-layout';
+import type { WebGPUQueue } from './webgpu-queue';
 
 export interface IWebGPUDepthBias {
     constantFactor: number;
@@ -181,7 +182,7 @@ export class WebGPUCommandBuffer extends CommandBuffer {
     private _wgpuRenderPass!: WebGPURenderPass;
 
     private _renderPassFuncQueue: ((renPassEncoder: GPURenderPassEncoder) => void)[] = [];
-    private _computeFuncQueue: ((computePassEncoder: GPUComputePassEncoder) => void)[] = [];
+    private _computeFuncQueue: ((computePassEncoder: GPUComputePassEncoder, previous: GPUComputePipeline | null) => GPUComputePipeline)[] = [];
 
     public initialize (info: CommandBufferInfo): boolean {
         this._type = info.type;
@@ -742,46 +743,69 @@ export class WebGPUCommandBuffer extends CommandBuffer {
     }
 
     public dispatch (info: DispatchInfo): void {
-        if (!this._curGPUPipelineState) {
-            return;
+        if (!this._curGPUPipelineState) return;
+
+        const indirectBuffer = info.indirectBuffer;
+        let nativeBuffer: GPUBuffer | null = null;
+        let byteOffset = 0;
+        if (indirectBuffer) {
+            const gpuBuffer = (indirectBuffer as WebGPUBuffer).gpuBuffer;
+            if (!(indirectBuffer.usage & BufferUsageBit.INDIRECT) || !gpuBuffer?.gpuBuffer) {
+                throw new Error('Indirect dispatch requires a live INDIRECT buffer.');
+            }
+            const indirectOffset = info.indirectOffset;
+            byteOffset = gpuBuffer.gpuOffset + indirectOffset;
+            if (!Number.isSafeInteger(indirectOffset) || indirectOffset < 0
+                || indirectOffset % 4 !== 0 || byteOffset % 4 !== 0
+                || indirectOffset + 12 > indirectBuffer.size) {
+                throw new RangeError('Invalid indirect dispatch byte range.');
+            }
+            nativeBuffer = gpuBuffer.gpuBuffer;
         }
-        // Prepare descriptor sets (same logic as bindStates)
+
         this._prepareDescriptorSets();
-
-        // Create compute pipeline
         this._curWebGPUPipelineState!.prepare(null!);
-
         const computePipeline = this._curGPUPipelineState.nativePipeline as GPUComputePipeline;
-
-        // Build bind groups for compute pass
         const { wgpuBindGroups, wgpuDynOffsets } = this._collectBindGroups();
+        const groupCountX = info.groupCountX;
+        const groupCountY = info.groupCountY;
+        const groupCountZ = info.groupCountZ;
 
-        const func = (passEncoder: GPUComputePassEncoder): void => {
-            passEncoder.setPipeline(computePipeline);
+        this._computeFuncQueue.push((passEncoder: GPUComputePassEncoder, previous: GPUComputePipeline | null): GPUComputePipeline => {
+            if (previous !== computePipeline) {
+                passEncoder.setPipeline(computePipeline);
+            }
             const gpuBindGroupSize = wgpuBindGroups.length;
             for (let i = 0; i < gpuBindGroupSize; i++) {
                 passEncoder.setBindGroup(i, wgpuBindGroups[i], wgpuDynOffsets[i]);
             }
-            passEncoder.dispatchWorkgroups(info.groupCountX, info.groupCountY, info.groupCountZ);
-        };
-        this._computeFuncQueue.push(func);
+            if (nativeBuffer) {
+                passEncoder.dispatchWorkgroupsIndirect(nativeBuffer, byteOffset);
+            } else {
+                passEncoder.dispatchWorkgroups(groupCountX, groupCountY, groupCountZ);
+            }
+            return computePipeline;
+        });
         ++this._numDispatches;
         this._isStateValid = false;
     }
 
     public submitComputePass (): void {
-        if (this._computeFuncQueue.length === 0) {
-            return;
-        }
+        const count = this._computeFuncQueue.length;
+        if (count === 0) return;
+
         const device = WebGPUDeviceManager.instance;
         const nativeDevice = device.nativeDevice!;
         const cmdEncoder = nativeDevice.createCommandEncoder();
         const computePassEncoder = cmdEncoder.beginComputePass();
-        this._computeFuncQueue.forEach((cb) => {
-            cb(computePassEncoder);
-        });
+        let previous: GPUComputePipeline | null = null;
+        for (let i = 0; i < count; i++) {
+            previous = this._computeFuncQueue[i](computePassEncoder, previous);
+        }
         computePassEncoder.end();
         nativeDevice.queue.submit([cmdEncoder.finish()]);
+        (device.queue as WebGPUQueue).numDispatches += count;
+        this._numDispatches -= count;
         this._computeFuncQueue.length = 0;
     }
 

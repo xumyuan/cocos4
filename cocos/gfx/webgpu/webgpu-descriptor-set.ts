@@ -154,7 +154,7 @@ export class WebGPUDescriptorSet extends DescriptorSet {
     }
 
     private _applyBindGroup (): void {
-        if (this._isDirty && this._gpuDescriptorSet) {
+        if ((this._isDirty || this._isResourceChange()) && this._gpuDescriptorSet) {
             const layout = this._layout as WebGPUDescriptorSetLayout;
             this._bindGroupEntries.clear();
             this._nativeGroups.clear();
@@ -172,10 +172,17 @@ export class WebGPUDescriptorSet extends DescriptorSet {
                 const descType = descriptors[descriptorIndex].type;
                 if (descType & DESCRIPTOR_BUFFER_TYPE) {
                     const defaultBuffer = device.defaultResource.buffer;
-                    let buffer = (this._buffers[descriptorIndex] || defaultBuffer) as WebGPUBuffer;
+                    let buffer = this._buffers[descriptorIndex] as WebGPUBuffer;
+                    if (!buffer || !buffer.gpuBuffer) {
+                        if (buffer) {
+                            buffer.resetChange();
+                            this._buffers[descriptorIndex] = null!;
+                        }
+                        buffer = defaultBuffer;
+                    }
                     if (buffer === defaultBuffer
                         && (descType & DESCRIPTOR_STORAGE_BUFFER_TYPE)) {
-                        buffer =  device.defaultResource.getStorageBuffer(bindIdx);
+                        buffer = device.defaultResource.getStorageBuffer(bindIdx);
                     }
                     this._bindBufferEntry(binding, buffer);
                     if (descType & (DescriptorType.DYNAMIC_STORAGE_BUFFER | DescriptorType.DYNAMIC_UNIFORM_BUFFER)) {
@@ -219,13 +226,6 @@ export class WebGPUDescriptorSet extends DescriptorSet {
         }
     }
 
-    private _hasResourceChange (resource: WebGPUBuffer | WebGPUTexture | WebGPUSampler): boolean {
-        if (resource && resource.hasChange) {
-            return true;
-        }
-        return false;
-    }
-
     private _isResourceChange (): boolean {
         const layout = this._layout as WebGPUDescriptorSetLayout;
         if (!layout) {
@@ -234,8 +234,16 @@ export class WebGPUDescriptorSet extends DescriptorSet {
         return layout.gpuDescriptorSetLayout!.bindings.some((bind) => {
             const binding = bind.binding;
             const index = this._gpuDescriptorSet!.descriptorIndices[binding];
-            const resource = this._buffers[index] as WebGPUBuffer || this._textures[index] || this._samplers[index];
-            return this._hasResourceChange(resource);
+            const buffer = this._buffers[index] as WebGPUBuffer | null;
+            if (buffer) {
+                const cached = this._bindGroupEntries.get(binding)?.resource as GPUBufferBinding | undefined;
+                const defaults = WebGPUDeviceManager.instance.defaultResource;
+                const expected = buffer === defaults.buffer && (bind.descriptorType & DESCRIPTOR_STORAGE_BUFFER_TYPE)
+                    ? defaults.getStorageBuffer(binding).gpuBuffer : buffer.gpuBuffer;
+                return !expected || cached?.buffer !== expected.gpuBuffer || cached?.size !== expected.size;
+            }
+            const resource = (this._textures[index] || this._samplers[index]) as WebGPUTexture | WebGPUSampler | null;
+            return !!resource?.hasChange;
         });
     }
 
