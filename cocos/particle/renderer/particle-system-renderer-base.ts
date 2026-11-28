@@ -161,6 +161,8 @@ export abstract class ParticleSystemRendererBase {
 
     public setTrailEnabled (_enabled: boolean): void {}
 
+    public validateTrailBudget (_capacity: number, _maxPoints: number): void {}
+
     public getParticleCountAsync (): Promise<number> { return Promise.resolve(this.getParticleCount()); }
 
     public getParticleCountInfo (): ParticleCountInfo {

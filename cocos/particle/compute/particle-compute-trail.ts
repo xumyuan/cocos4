@@ -12,14 +12,15 @@ import type { ComputeCommand } from '../../rendering/custom/executor';
 import type { ProgramLibrary } from '../../rendering/custom/private';
 import GradientRange from '../animator/gradient-range';
 import { ParticleSpace } from '../enum';
+import { MAX_COMPUTE_TRAIL_POINTS, validateComputeTrailPointCount } from '../renderer/particle-system-renderer-data';
 import {
     ComputeColorOffset, ComputeColorRange, ComputeScalar, DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES,
     PACKED_SCALAR_CURVE_COUNT_OFFSET, ParticleComputeCurvePacker,
 } from './particle-compute-curves';
 import {
     ComputeDrawOffset, createParticleComputeDispatch, flushParticleComputeCommands, getParticleComputeBindingLayout,
-    getParticleComputeProgram, PARTICLE_COMPUTE_WORKGROUP_SIZE, prepareParticleComputeWrite, runParticleComputePass,
-    validateParticleComputeBuffer, validateParticleComputeCapacity,
+    getParticleComputeProgram, migrateParticleBuffers, PARTICLE_COMPUTE_WORKGROUP_SIZE, prepareParticleComputeWrite,
+    runParticleComputePass, validateParticleComputeBuffer, validateParticleComputeCapacity,
 } from './particle-compute-effect';
 import type { Disposable, ParticleComputeBindingLayout } from './particle-compute-effect';
 import type { ParticleComputeSimulation } from './particle-compute-simulation';
@@ -158,7 +159,7 @@ function getSharedTrailResources (device: Device): TrailShared {
  * GPU history and pulled vertex state for the Particles/Stretch trail module.
  */
 export class ParticleComputeTrail {
-    public static readonly MAX_POINTS = 4096;
+    public static readonly MAX_POINTS = MAX_COMPUTE_TRAIL_POINTS;
 
     /** Validate enabled device limits for trail storage buffers without allocating GPU memory. */
     public static validateBudget (device: Device, capacity: number, maxPoints: number): {
@@ -169,9 +170,7 @@ export class ParticleComputeTrail {
         readonly indexBytes: number;
     } {
         validateParticleComputeCapacity(capacity);
-        if (!Number.isInteger(maxPoints) || maxPoints < 1 || maxPoints > ParticleComputeTrail.MAX_POINTS) {
-            throw new RangeError('Invalid particle trail capacity or history point budget');
-        }
+        validateComputeTrailPointCount(maxPoints);
         const groups = Math.ceil(capacity / PARTICLE_COMPUTE_WORKGROUP_SIZE);
         const groupDispatch = createParticleComputeDispatch(device, groups);
         const historyBytes = capacity * maxPoints * 48;
@@ -257,6 +256,38 @@ export class ParticleComputeTrail {
 
     public get capacity (): number {
         return this._simulation.capacity;
+    }
+
+    public get hasHistory (): boolean {
+        return this._mayHaveHistory;
+    }
+
+    public grow (simulation: ParticleComputeSimulation): ParticleComputeTrail {
+        this._assertAlive();
+        if (simulation.capacity <= this.capacity) {
+            throw new RangeError('Particle trail grow target must exceed current capacity');
+        }
+        flushParticleComputeCommands(this._device, this._state);
+        const next = new ParticleComputeTrail(this._device, simulation, this.maxPoints, this._compiled);
+        try {
+            const params = new Uint32Array([
+                this.capacity, simulation.capacity, this.maxPoints, 0,
+                this._groups, next._groups, 0, 0,
+                0, 0, 0, 0,
+            ]);
+            migrateParticleBuffers(this._device, 'trail', next._state, this.capacity, params, {
+                OldData: this._history,
+                OldControl: this._control,
+                NewData: next._history,
+                NewControl: next._control,
+            });
+            next._tick = this._tick;
+            next._mayHaveHistory = this._mayHaveHistory;
+            return next;
+        } catch (error) {
+            next.destroy();
+            throw error;
+        }
     }
 
     public get indexBuffer (): Buffer {

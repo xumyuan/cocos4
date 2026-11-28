@@ -47,6 +47,12 @@ CCEffect %{
     - compute: render-prepare
       pass: particle-compute-render
       phase: prepare
+    - compute: resize-simulation
+      pass: particle-compute-resize
+      phase: simulation
+    - compute: resize-trail
+      pass: particle-compute-resize
+      phase: trail
 }%
 
 CCProgram compute-common %{
@@ -1188,6 +1194,128 @@ void main() {
         vertices[base + PARTICLE_RENDER_VERTEX_VELOCITY_X] = floatBitsToUint(p.renderVelocity.x);
         vertices[base + PARTICLE_RENDER_VERTEX_VELOCITY_Y] = floatBitsToUint(p.renderVelocity.y);
         vertices[base + PARTICLE_RENDER_VERTEX_VELOCITY_Z] = floatBitsToUint(p.renderVelocity.z);
+    }
+}
+}%
+
+CCProgram resize-common %{
+layout(local_size_x = 64) in;
+#include <compute-common>
+#include <particle-compute/layout>
+
+#pragma rate ResizeParams pass
+layout(std140) uniform ResizeParams {
+    uvec4 sizes;
+    uvec4 offsets;
+    uvec4 layoutInfo;
+};
+
+#pragma rate OldData pass
+layout(std430) readonly buffer OldData {
+    uint oldData[];
+};
+
+#pragma rate OldControl pass
+layout(std430) readonly buffer OldControl {
+    uint oldControl[];
+};
+
+#pragma rate NewData pass
+layout(std430) buffer NewData {
+    uint newData[];
+};
+
+#pragma rate NewControl pass
+layout(std430) buffer NewControl {
+    uint newControl[];
+};
+}%
+
+CCProgram resize-simulation %{
+precision highp float;
+#include <resize-common>
+
+#pragma rate ResizeLiveArgs pass
+layout(std430) buffer ResizeLiveArgs {
+    uint liveArgs[];
+};
+
+const uint STATE_WORDS = 44u;
+
+void main() {
+    uint i = ccParticleInvocationIndex();
+    if (layoutInfo.w != 0u) {
+        if (i < min(sizes.x, sizes.y)) {
+            newControl[offsets.w + i] = oldControl[offsets.z + i];
+        }
+        if (i == 0u) {
+            newControl[PARTICLE_SIM_CTRL_ARC_TOTAL] = oldControl[PARTICLE_SIM_CTRL_ARC_TOTAL];
+            newControl[PARTICLE_SIM_CTRL_ARC_LAST_TIME] = oldControl[PARTICLE_SIM_CTRL_ARC_LAST_TIME];
+        }
+        return;
+    }
+    if (i >= sizes.y) return;
+
+    uint live = oldControl[PARTICLE_SIM_CTRL_LIVE_COUNT];
+    uint oldAlive = oldControl[PARTICLE_SIM_CTRL_ALIVE_OFFSET];
+    if (i < sizes.x) {
+        for (uint word = 0u; word < STATE_WORDS; ++word) {
+            newData[i * STATE_WORDS + word] = oldData[i * STATE_WORDS + word];
+        }
+        newControl[offsets.y + i] = oldControl[offsets.x + i];
+        newControl[offsets.w + i] = oldControl[offsets.z + i];
+    } else {
+        newControl[offsets.y + i] = 0u;
+        newControl[offsets.w + i] = 0u;
+    }
+
+    if (i < live) {
+        newControl[layoutInfo.x + i] = oldControl[oldAlive + i];
+    }
+    if (i < sizes.y - live) {
+        uint oldFree = oldControl[PARTICLE_SIM_CTRL_FREE_COUNT];
+        newControl[sizes.w + i] = i < oldFree ? oldControl[sizes.z + i] : sizes.x + (i - oldFree);
+    }
+
+    if (i == 0u) {
+        for (uint word = 0u; word < PARTICLE_SIM_CTRL_HEADER_WORDS; ++word) {
+            newControl[word] = oldControl[word];
+        }
+        newControl[PARTICLE_SIM_CTRL_ALIVE_OFFSET] = layoutInfo.x;
+        newControl[PARTICLE_SIM_CTRL_NEXT_ALIVE_OFFSET] = layoutInfo.y;
+        newControl[PARTICLE_SIM_CTRL_FREE_COUNT] = sizes.y - live;
+
+        uint groups = max(1u, live / 64u + uint(live % 64u != 0u));
+        uint x = min(groups, max(layoutInfo.z, 1u));
+        liveArgs[0] = x;
+        liveArgs[1] = (groups - 1u) / x + 1u;
+        liveArgs[2] = 1u;
+    }
+}
+}%
+
+CCProgram resize-trail %{
+precision highp float;
+#include <resize-common>
+
+void main() {
+    uint handle = ccParticleInvocationIndex();
+    if (handle >= sizes.x) return;
+
+    uint oldMeta = PARTICLE_TRAIL_CTRL_HEADER_WORDS + offsets.x + sizes.x + handle * PARTICLE_TRAIL_META_WORDS;
+    uint newMeta = PARTICLE_TRAIL_CTRL_HEADER_WORDS + offsets.y + sizes.y + handle * PARTICLE_TRAIL_META_WORDS;
+    for (uint word = 0u; word < PARTICLE_TRAIL_META_WORDS; ++word) {
+        newControl[newMeta + word] = oldControl[oldMeta + word];
+    }
+
+    uint head = oldControl[oldMeta + PARTICLE_TRAIL_META_HEAD];
+    uint count = oldControl[oldMeta + PARTICLE_TRAIL_META_COUNT];
+    for (uint j = 0u; j < count; ++j) {
+        uint ring = (head + j) % sizes.z;
+        uint offset = (handle * sizes.z + ring) * 12u;
+        for (uint word = 0u; word < 12u; ++word) {
+            newData[offset + word] = oldData[offset + word];
+        }
     }
 }
 }%

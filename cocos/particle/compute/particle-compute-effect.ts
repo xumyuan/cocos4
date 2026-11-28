@@ -2,7 +2,8 @@
 
 import { cclegacy } from '../../core';
 import {
-    CommandBuffer, CommandBufferInfo, Device, DispatchInfo, PipelineBindPoint, PipelineState, PipelineStateInfo,
+    BufferInfo, BufferUsageBit, CommandBuffer, CommandBufferInfo, DescriptorSetInfo,
+    Device, DispatchInfo, MemoryUsageBit, PipelineBindPoint, PipelineState, PipelineStateInfo,
 } from '../../gfx';
 import type { Buffer, DescriptorSetLayout, Shader, ShaderInfo } from '../../gfx';
 import type { MacroRecord } from '../../render-scene/core/pass-utils';
@@ -268,6 +269,49 @@ export function runParticleComputePass (
     if (!inDirectorFrame) {
         flushParticleComputeCommands(device, group);
     }
+}
+
+export function migrateParticleBuffers (
+    device: Device,
+    kernel: 'simulation' | 'trail',
+    group: Buffer,
+    count: number,
+    params: Uint32Array,
+    buffers: Record<string, Buffer>,
+): void {
+    const names = Object.keys(buffers);
+    const program = getParticleComputeProgram(device, 'resize', kernel);
+    const layout = getParticleComputeBindingLayout(program, ['ResizeParams', ...names]);
+    const ubo = device.createBuffer(new BufferInfo(
+        BufferUsageBit.UNIFORM | BufferUsageBit.TRANSFER_DST,
+        MemoryUsageBit.DEVICE,
+        params.byteLength,
+        params.byteLength,
+    ));
+    const set = device.createDescriptorSet(new DescriptorSetInfo(layout.setLayout));
+    try {
+        ubo.update(params);
+        set.bindBuffer(layout.bindings.ResizeParams, ubo);
+        for (const name of names) {
+            set.bindBuffer(layout.bindings[name], buffers[name]);
+        }
+        set.update();
+        const info = createParticleComputeDispatch(device, Math.ceil(count / PARTICLE_COMPUTE_WORKGROUP_SIZE));
+        runParticleComputePass(device, kernel, group, null, [{
+            pipeline: program.pipeline,
+            set,
+            slot: layout.setIndex,
+            info,
+        }]);
+    } catch (error) {
+        set.destroy();
+        ubo.destroy();
+        throw error;
+    }
+    afterParticleComputeSubmit(device, group, () => {
+        set.destroy();
+        ubo.destroy();
+    });
 }
 
 interface ParticleComputeProgram {

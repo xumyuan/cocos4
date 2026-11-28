@@ -8,7 +8,7 @@ import type { ComputeCommand } from '../../rendering/custom/executor';
 import { ComputeBirthBatchOffset, PARTICLE_COMPUTE_BIRTH_FLOATS, ParticleComputeBirthBatch } from './particle-compute-birth';
 import {
     createParticleComputeDispatch, flushParticleComputeCommands, getParticleComputeBindingLayout,
-    getParticleComputeProgram, PARTICLE_COMPUTE_STATE_STRIDE, PARTICLE_COMPUTE_WORKGROUP_SIZE,
+    getParticleComputeProgram, migrateParticleBuffers, PARTICLE_COMPUTE_STATE_STRIDE, PARTICLE_COMPUTE_WORKGROUP_SIZE,
     prepareParticleComputeWrite, readParticleComputeCount, runParticleComputePass,
     setParticleComputeDispatch, validateParticleComputeBuffer, validateParticleComputeCapacity,
 } from './particle-compute-effect';
@@ -73,6 +73,15 @@ interface ScanLevel {
     readonly addDispatch: DispatchInfo | null;
 }
 
+interface SimulationBudget {
+    readonly groupCount: number;
+    readonly fullDispatch: DispatchInfo;
+    readonly scanLevelCount: number;
+    readonly offsets: readonly number[];
+    readonly stateBytes: number;
+    readonly controlBytes: number;
+}
+
 /**
  * @engineInternal
  * GPU implementation of existing particle state; consumers resolve stable handles through the current alive list.
@@ -108,9 +117,38 @@ export class ParticleComputeSimulation {
     private readonly _paramFloats: Float32Array;
     private _birthWords = new Uint32Array(INITIAL_BIRTH_BATCHES * BIRTH_BATCH_WORDS);
     private _birthFloats = new Float32Array(this._birthWords.buffer);
-    private readonly _groups: number;
     private readonly _seed: number;
     private readonly _enableStateReadback: boolean;
+
+    public static validateBudget (device: Device, capacity: number): SimulationBudget {
+        validateParticleComputeCapacity(capacity);
+        const groupCount = Math.ceil(capacity / PARTICLE_COMPUTE_WORKGROUP_SIZE);
+        const fullDispatch = createParticleComputeDispatch(device, groupCount);
+
+        // Single-group pools (<= 64) compact in shared memory inside simulation-update without prefix/scan scratch.
+        const prefix = ComputeSimControlOffset.HEADER_WORDS;
+        const sums = groupCount > 1 ? prefix + capacity : prefix;
+        let free = sums + groupCount;
+        let scanLevelCount = groupCount > 1 ? 1 : 0;
+        let count = groupCount;
+        while (count > PARTICLE_COMPUTE_WORKGROUP_SIZE) {
+            count = Math.ceil(count / PARTICLE_COMPUTE_WORKGROUP_SIZE);
+            free += count;
+            ++scanLevelCount;
+        }
+        const generations = free + capacity;
+        const aliveA = generations + capacity;
+        const aliveB = aliveA + capacity;
+        const arcs = aliveB + capacity;
+        const rows = arcs + MAX_BATCHES;
+        const stateBytes = capacity * PARTICLE_COMPUTE_STATE_STRIDE;
+        const controlBytes = (rows + capacity) * Uint32Array.BYTES_PER_ELEMENT;
+        validateParticleComputeBuffer(device, stateBytes, 'Particle simulation state');
+        validateParticleComputeBuffer(device, controlBytes, 'Particle simulation control');
+
+        const offsets = [prefix, sums, free, aliveA, generations, aliveB, arcs, rows];
+        return { groupCount, fullDispatch, scanLevelCount, offsets, stateBytes, controlBytes };
+    }
 
     public constructor (
         private readonly _device: Device,
@@ -123,12 +161,13 @@ export class ParticleComputeSimulation {
         if (_device.gfxAPI !== API.WEBGPU) {
             throw new Error('Compute particles require WebGPU');
         }
-        validateParticleComputeCapacity(capacity);
+
+        const budget = ParticleComputeSimulation.validateBudget(_device, capacity);
+        const { scanLevelCount } = budget;
+        this._fullDispatch = budget.fullDispatch;
         const randomSalt = Math.floor(Math.random() * 0x100000000) >>> 0;
         const instanceMix = Math.imul(nextSimulationInstanceID++, 0x9e3779b1) >>> 0;
         this._seed = (seed === undefined ? randomSalt ^ instanceMix : seed) >>> 0;
-        this._groups = Math.ceil(capacity / PARTICLE_COMPUTE_WORKGROUP_SIZE);
-        this._fullDispatch = createParticleComputeDispatch(_device, this._groups);
 
         const own = <T extends Disposable>(r: T): T => {
             this._owned.push(r);
@@ -142,28 +181,6 @@ export class ParticleComputeSimulation {
             return own(_device.createBuffer(new BufferInfo(bufferUsage, MemoryUsageBit.DEVICE, bytes, stride)));
         };
 
-        // Single-group pools (<= 64) compact in shared memory inside simulation-update without prefix/scan scratch.
-        const prefix = ComputeSimControlOffset.HEADER_WORDS;
-        const sums = this._groups > 1 ? prefix + capacity : prefix;
-        let free = sums;
-        let scanLevelCount = 0;
-        if (this._groups === 1) {
-            free += 1;
-        } else {
-            for (let count = this._groups; ; count = Math.ceil(count / PARTICLE_COMPUTE_WORKGROUP_SIZE)) {
-                ++scanLevelCount;
-                free += count;
-                if (count <= PARTICLE_COMPUTE_WORKGROUP_SIZE) {
-                    break;
-                }
-            }
-        }
-        const generations = free + capacity;
-        const aliveA = generations + capacity;
-        const aliveB = aliveA + capacity;
-        const arcs = aliveB + capacity;
-        const rows = arcs + MAX_BATCHES;
-
         const alignment = _device.capabilities.uboOffsetAlignment;
         this._paramStride = Math.ceil(FRAME_PARAM_SIZE / alignment) * alignment;
         this._paramWords = new Uint32Array((scanLevelCount * this._paramStride + FRAME_PARAM_SIZE) / Uint32Array.BYTES_PER_ELEMENT);
@@ -172,10 +189,10 @@ export class ParticleComputeSimulation {
         this._paramWords[FrameParamWord.SCAN_LEVELS] = scanLevelCount;
         this._paramWords[FrameParamWord.SEED] = this._seed;
         this._paramWords[FrameParamWord.MAX_GROUPS_X] = _device.capabilities?.maxComputeWorkGroupCount?.x || 65535;
-        this._paramWords.set([prefix, sums, free, aliveA, generations, aliveB, arcs, rows], FrameParamWord.PREFIX);
+        this._paramWords.set(budget.offsets, FrameParamWord.PREFIX);
 
-        let scanOffset = sums;
-        let scanCount = this._groups;
+        let scanOffset = this._paramWords[FrameParamWord.SUMS];
+        let scanCount = budget.groupCount;
         for (let level = 0; level < scanLevelCount; ++level) {
             const slice = (level + 1) * this._paramStride / Uint32Array.BYTES_PER_ELEMENT;
             const nextOffset = scanOffset + scanCount;
@@ -192,8 +209,8 @@ export class ParticleComputeSimulation {
             this._shared = getSharedSimulationResources(_device);
             const stateUsage = enableStateReadback ? BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_SRC : BufferUsageBit.STORAGE;
             const indirectUsage = BufferUsageBit.STORAGE | BufferUsageBit.INDIRECT | BufferUsageBit.TRANSFER_SRC;
-            this._state = buffer(capacity * PARTICLE_COMPUTE_STATE_STRIDE, stateUsage, PARTICLE_COMPUTE_STATE_STRIDE);
-            this._control = buffer((rows + capacity) * 4, BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_SRC);
+            this._state = buffer(budget.stateBytes, stateUsage, PARTICLE_COMPUTE_STATE_STRIDE);
+            this._control = buffer(budget.controlBytes, BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_SRC);
             this._parameters = buffer(this._paramWords.byteLength, BufferUsageBit.UNIFORM);
             this._births = buffer(this._birthWords.byteLength);
             this._modules = buffer(4096);
@@ -245,6 +262,65 @@ export class ParticleComputeSimulation {
     /** Conservative upper bound on GPU live particle count, tightened on async readback. */
     public get activeBound (): number {
         return this._activeBound;
+    }
+
+    /** @engineInternal */
+    public syncTick (tickId: number): void {
+        this._tick = tickId;
+    }
+
+    public grow (capacity: number): ParticleComputeSimulation {
+        this._assertAlive();
+        validateParticleComputeCapacity(capacity);
+        if (capacity <= this.capacity) {
+            throw new RangeError('Particle simulation grow target must exceed current capacity');
+        }
+        return this._resize(capacity, false);
+    }
+
+    /** Start with no live handles, keeping the emitter's arc state and the surviving slots' texture rows. */
+    public createEmptyPool (capacity: number): ParticleComputeSimulation {
+        this._assertAlive();
+        return this._resize(capacity, true);
+    }
+
+    private _resize (capacity: number, emptyPool: boolean): ParticleComputeSimulation {
+        flushParticleComputeCommands(this._device, this._state);
+        const next = new ParticleComputeSimulation(this._device, capacity, 0, this._seed, this._enableStateReadback);
+        try {
+            const oldWords = this._paramWords;
+            const newWords = next._paramWords;
+            const maxGroupsX = this._device.capabilities?.maxComputeWorkGroupCount?.x || 65535;
+            const params = new Uint32Array([
+                this.capacity, capacity, oldWords[FrameParamWord.FREE], newWords[FrameParamWord.FREE],
+                oldWords[FrameParamWord.GENERATIONS], newWords[FrameParamWord.GENERATIONS],
+                oldWords[FrameParamWord.ROWS], newWords[FrameParamWord.ROWS],
+                newWords[FrameParamWord.ALIVE_A], newWords[FrameParamWord.ALIVE_B], maxGroupsX, Number(emptyPool),
+            ]);
+            const copyCount = emptyPool ? Math.min(this.capacity, capacity) : capacity;
+            migrateParticleBuffers(this._device, 'simulation', next._state, copyCount, params, {
+                OldData: this._state,
+                OldControl: this._control,
+                NewData: next._state,
+                NewControl: next._control,
+                ResizeLiveArgs: next._liveArgs,
+            });
+            if (emptyPool) {
+                // Submit the copy before the caller releases the old control buffer.
+                flushParticleComputeCommands(this._device, next._state);
+                next._epoch = this._epoch + 1;
+                return next;
+            }
+            next._tick = this._tick;
+            next._epoch = this._epoch;
+            next._activeBound = this._activeBound;
+            next._totalRequested = this._totalRequested;
+            next._knownEmpty = this._knownEmpty;
+            return next;
+        } catch (error) {
+            next.destroy();
+            throw error;
+        }
     }
 
     public tick (

@@ -12,10 +12,12 @@ import { type IMaterialInstanceInfo, MaterialInstance } from '../../render-scene
 import { type IParticleModule, type Particle, PARTICLE_MODULE_NAME } from '../particle';
 import { ParticleAlignmentSpace, ParticleRenderMode, ParticleSpace } from '../enum';
 import type { ParticleSystem } from '../particle-system';
-import type ParticleSystemRenderer from './particle-system-renderer-data';
+import ParticleSystemRenderer, { validateComputeTrailPointCount } from './particle-system-renderer-data';
 import { type ParticleCountInfo, ParticleSystemRendererBase } from './particle-system-renderer-base';
 import ParticleComputeModel from '../models/particle-compute-model';
+import { afterParticleComputeSubmit } from '../compute/particle-compute-effect';
 import { ParticleComputeSimulation } from '../compute/particle-compute-simulation';
+import { ParticleLifetimeWindow } from '../compute/particle-compute-lifetime';
 import { compileParticleComputeBirth, ParticleComputeBirthBatch } from '../compute/particle-compute-birth';
 import { compileParticleComputeModules } from '../compute/particle-compute-modules';
 import { compileParticleComputeTrail, ParticleComputeTrail } from '../compute/particle-compute-trail';
@@ -24,6 +26,7 @@ import { ParticleComputeModuleConfigTracker, ParticleComputeTrailConfigTracker }
 
 const _gravityVec = new Vec3();
 const _gravityMatrix = new Mat4();
+const INITIAL_CAPACITY = 64;
 const DRAIN_POLL_INTERVAL = 15;
 
 /** GPU time values are f32; anything that overflows or is NaN becomes 0. */
@@ -345,6 +348,8 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     // END verbatim copy from particle-system-renderer-cpu.ts
 
     private _simulation: ParticleComputeSimulation | null = null;
+    private _maxCapacity = INITIAL_CAPACITY;
+    private readonly _lifetimeWindow = new ParticleLifetimeWindow();
     private readonly _births: ParticleComputeBirthBatch[] = [];
     private _mayHaveParticles = false;
     private _lastCount = 0;
@@ -395,8 +400,9 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
     protected _initModel (): void {
         if (!this._model && this._particleSystem) {
+            this._maxCapacity = Math.max(1, this._particleSystem.capacity);
             this._model = cclegacy.director.root.createModel(ParticleComputeModel);
-            this._model!.setCapacity(this._particleSystem.capacity);
+            this._model!.setCapacity(Math.min(this._maxCapacity, INITIAL_CAPACITY));
             this._model!.visFlags = this._particleSystem.visibility;
         }
     }
@@ -404,11 +410,13 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     public onInit (ps: ParticleSystem): void {
         try {
             super.onInit(ps);
+            this._validatePoolCapacity(Math.max(1, ps.capacity));
             this._initModel();
             this.updateMaterialParams();
             this.updateTrailMaterial();
             this.setVertexAttributes();
-            this._simulation = new ParticleComputeSimulation(deviceManager.gfxDevice, Math.max(1, ps.capacity), finiteF32(ps.time));
+            const initialCapacity = Math.min(this._maxCapacity, INITIAL_CAPACITY);
+            this._simulation = new ParticleComputeSimulation(deviceManager.gfxDevice, initialCapacity, finiteF32(ps.time));
             this._bindState();
             this._inited = true;
         } catch (error) {
@@ -420,18 +428,34 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         }
     }
 
-    public onCapacityChanged (capacity: number): void {
-        const target = Math.max(1, capacity);
+    private _validatePoolCapacity (capacity: number): void {
+        ParticleComputeSimulation.validateBudget(deviceManager.gfxDevice, capacity);
         const ps = this._particleSystem;
         if (ps?._trailModule?.enable) {
-            ParticleComputeTrail.validateBudget(deviceManager.gfxDevice, target, ps.renderer.computeTrailMaxPoints);
+            this.validateTrailBudget(capacity, ps.renderer.computeTrailMaxPoints);
+        } else if (ps) {
+            validateComputeTrailPointCount(ps.renderer.computeTrailMaxPoints);
         }
-        const previous = this._simulation;
-        if (!previous || previous.capacity === target) {
-            super.onCapacityChanged(capacity);
+    }
+
+    public onCapacityChanged (capacity: number): void {
+        const maxCapacity = Math.max(1, capacity);
+        this._validatePoolCapacity(maxCapacity);
+
+        const initialCapacity = Math.min(maxCapacity, INITIAL_CAPACITY);
+        if (!this._simulation) {
+            super.onCapacityChanged(initialCapacity);
+            this._maxCapacity = maxCapacity;
             return;
         }
-        const next = new ParticleComputeSimulation(deviceManager.gfxDevice, target, finiteF32(this._particleSystem?.time ?? 0));
+        this._resetPool(initialCapacity);
+        this._maxCapacity = maxCapacity;
+    }
+
+    private _resetPool (capacity: number, preserveArc = false): void {
+        const next = preserveArc
+            ? this._simulation!.createEmptyPool(capacity)
+            : new ParticleComputeSimulation(deviceManager.gfxDevice, capacity, finiteF32(this._particleSystem?.time ?? 0));
         try {
             super.onCapacityChanged(capacity);
         } catch (error) {
@@ -439,9 +463,10 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             throw error;
         }
         this._destroyComputeTrail();
-        this._resetRendererState();
-        previous.destroy();
+        const previous = this._simulation;
         this._simulation = next;
+        this._resetRendererState();
+        previous?.destroy();
         this._bindState();
     }
 
@@ -480,7 +505,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         const stepDt = Math.max(0, finiteF32(dt));
         const systemTime = finiteF32(ps.time);
 
-        if (this._simulation.capacity !== Math.max(1, ps.capacity)) {
+        if (this._maxCapacity !== Math.max(1, ps.capacity)) {
             const pendingBirths = this._births.slice();
             this.onCapacityChanged(ps.capacity);
             if (pendingBirths.length > 0 && ps.capacity > 0) {
@@ -490,6 +515,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
                 this._countValid = false;
             }
         }
+        this._ensureCapacity();
 
         const material = ps.getMaterialInstance(0) || this.getDefaultMaterial();
         if (material) {
@@ -522,6 +548,9 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             this._gravityComponents,
             this._moduleVersion,
         );
+        if (this._simulation.capacity < this._maxCapacity) {
+            this._lifetimeWindow.advance(this._births, moduleData, stepDt);
+        }
         if (this._births.length > 0) {
             this._committedBirthRevision = this._birthRevision;
         }
@@ -544,6 +573,80 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             this.getParticleCountAsync().then(finish, finish);
         }
         return this._mayHaveParticles ? -1 : 0;
+    }
+
+    private _ensureCapacity (): void {
+        const previous = this._simulation!;
+        if (previous.capacity === this._maxCapacity || !this._births.length) return;
+
+        let requested = 0;
+        for (let i = 0; i < this._births.length; ++i) {
+            requested += this._births[i].count;
+        }
+        const liveBound = Math.min(previous.activeBound, this._lifetimeWindow.count);
+        const needed = Math.min(this._maxCapacity, liveBound + requested);
+        if (needed <= previous.capacity) return;
+
+        const target = Math.min(this._maxCapacity, Math.max(previous.capacity * 2, 2 ** Math.ceil(Math.log2(needed))));
+        const device = deviceManager.gfxDevice;
+        const ps = this._particleSystem!;
+
+        const oldTrail = this._trail;
+        const oldModel = this._computeTrailModel;
+        const emptyPool = previous.activeBound === 0 && (!oldTrail || !oldTrail.hasHistory);
+        const next = emptyPool
+            ? previous.createEmptyPool(target)
+            : previous.grow(target);
+        let trail: ParticleComputeTrail | null = null;
+        let model: scene.Model | null = null;
+        try {
+            if (emptyPool) {
+                next.syncTick(previous.tickId);
+            }
+            const material = this._trailEnabled ? this._trailMaterial : null;
+            if (oldTrail && material) {
+                trail = emptyPool
+                    ? new ParticleComputeTrail(device, next, oldTrail.maxPoints, this._compiledTrail!)
+                    : oldTrail.grow(next);
+                model = this._createTrailModel(trail, material);
+                if (this._model?.scene && !model.scene) {
+                    ps._getRenderScene().addModel(model);
+                }
+            }
+            this._model?.setCapacity(target);
+        } catch (error) {
+            if (model) {
+                model.scene?.removeModel(model);
+                cclegacy.director.root.destroyModel(model);
+            }
+            trail?.destroy();
+            next.destroy();
+            if (oldTrail && this._trailMaterial) {
+                oldTrail.bindDrawBuffers(this._trailMaterial.passes);
+            }
+            throw error;
+        }
+
+        this._simulation = next;
+        this._trail = trail;
+        this._computeTrailModel = model;
+        if (target === this._maxCapacity) {
+            this._lifetimeWindow.clear();
+        }
+        this._bindState();
+        if (oldModel) {
+            oldModel.scene?.removeModel(oldModel);
+            cclegacy.director.root.destroyModel(oldModel);
+        }
+        if (emptyPool) {
+            oldTrail?.destroy();
+            previous.destroy();
+        } else {
+            afterParticleComputeSubmit(device, next.stateBuffer, () => {
+                oldTrail?.destroy();
+                previous.destroy();
+            });
+        }
     }
 
     private _bindState (): void {
@@ -637,9 +740,16 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     }
 
     public setTrailEnabled (enabled: boolean): void {
-        if (!enabled) {
+        if (enabled) {
+            const ps = this._particleSystem!;
+            this.validateTrailBudget(ps.capacity, ps.renderer.computeTrailMaxPoints);
+        } else {
             this._disableComputeTrail();
         }
+    }
+
+    public validateTrailBudget (capacity: number, maxPoints: number): void {
+        ParticleComputeTrail.validateBudget(deviceManager.gfxDevice, Math.max(1, capacity), maxPoints);
     }
 
     private _disableComputeTrail (): void {
@@ -823,6 +933,10 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
                 this._countTick = tick;
                 if (count === 0 && this._births.length === 0) {
                     this._mayHaveParticles = false;
+                    const minimum = Math.min(this._maxCapacity, INITIAL_CAPACITY);
+                    if (simulation.capacity > minimum && !this._particleSystem?.isEmitting) {
+                        cclegacy.director.once(cclegacy.Director.EVENT_END_FRAME, this._releaseDrainedPool, this);
+                    }
                 }
             } else if (tick > this._countTick || !this._countValid) {
                 this._lastCount = count;
@@ -832,12 +946,45 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         return count;
     }
 
+    private _releaseDrainedPool (): void {
+        const minimum = Math.min(this._maxCapacity, INITIAL_CAPACITY);
+        if (this._disposed || !this._simulation || this._simulation.capacity <= minimum
+            || this.hasAliveParticles() || this._particleSystem?.isEmitting) {
+            return;
+        }
+        const next = this._simulation.createEmptyPool(minimum);
+        try {
+            super.onCapacityChanged(minimum);
+        } catch {
+            next.destroy();
+            return;
+        }
+        this._destroyComputeTrail();
+        const previous = this._simulation;
+        next.syncTick(this._countTick);
+        this._simulation = next;
+        this._lifetimeWindow.clear();
+        if (this._model) {
+            this._model.clear();
+            this._model.enabled = false;
+        }
+        previous.destroy();
+        this._bindState();
+    }
+
     public clear (): void {
-        this._simulation?.clear();
-        this._resetRendererState();
+        const sim = this._simulation;
+        const minimum = Math.min(this._maxCapacity, INITIAL_CAPACITY);
+        if (sim && sim.capacity > minimum) {
+            this._resetPool(minimum, true);
+        } else {
+            sim?.clear();
+            this._resetRendererState();
+        }
     }
 
     private _resetRendererState (): void {
+        this._lifetimeWindow.clear();
         this._nextDrainPoll = 0;
         this._epoch++;
         this._pollPending = false;
@@ -866,6 +1013,8 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         if (this._disposed) return;
 
         this._disposed = true;
+        this._lifetimeWindow.clear();
+        cclegacy.director.off(cclegacy.Director.EVENT_END_FRAME, this._releaseDrainedPool, this);
         this._inited = false;
         this._epoch++;
         this._births.length = 0;
