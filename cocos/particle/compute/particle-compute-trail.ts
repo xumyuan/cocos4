@@ -1,11 +1,15 @@
 /* Copyright (c) 2026 Xiamen Yaji Software Co., Ltd. */
 
+import { cclegacy } from '../../core';
 import { Mat4 } from '../../core/math';
 import {
     API, Buffer, BufferInfo, BufferUsageBit,
-    DescriptorSet, DescriptorSetInfo, Device, DispatchInfo, MemoryUsageBit, PipelineState,
+    DescriptorSet, DescriptorSetInfo, Device, DispatchInfo, MemoryUsageBit,
 } from '../../gfx';
+import type { Pass } from '../../render-scene';
 import type { MacroRecord } from '../../render-scene/core/pass-utils';
+import type { ComputeCommand } from '../../rendering/custom/executor';
+import type { ProgramLibrary } from '../../rendering/custom/private';
 import GradientRange from '../animator/gradient-range';
 import { ParticleSpace } from '../enum';
 import {
@@ -14,11 +18,11 @@ import {
 } from './particle-compute-curves';
 import {
     ComputeDrawOffset, createParticleComputeDispatch, flushParticleComputeCommands, getParticleComputeBindingLayout,
-    getParticleComputeProgram, PARTICLE_COMPUTE_STATE_STRIDE, PARTICLE_COMPUTE_WORKGROUP_SIZE,
-    ParticleComputeStateSets, runParticleComputePass,
+    getParticleComputeProgram, PARTICLE_COMPUTE_WORKGROUP_SIZE, prepareParticleComputeWrite, runParticleComputePass,
     validateParticleComputeBuffer, validateParticleComputeCapacity,
 } from './particle-compute-effect';
 import type { Disposable, ParticleComputeBindingLayout } from './particle-compute-effect';
+import type { ParticleComputeSimulation } from './particle-compute-simulation';
 
 export const ComputeTrailOffset = {
     WIDTH: 0,
@@ -44,25 +48,10 @@ export const ComputeTrailMetaOffset = {
     COUNT: 3,
     INDEX_COUNT: 4,
     INDEX_PREFIX: 5,
+    TIP_WIDTH: 6,
+    TIP_COLOR: 7,
     WORDS: 8,
 } as const;
-
-export const ComputeTrailVertexOffset = {
-    POSITION_X: 0,
-    POSITION_Y: 1,
-    POSITION_Z: 2,
-    DIRECTION: 3,
-    WIDTH: 4,
-    U: 5,
-    V: 6,
-    TANGENT_X: 7,
-    TANGENT_Y: 8,
-    TANGENT_Z: 9,
-    COLOR: 10,
-    WORDS: 11,
-} as const;
-
-const TRAIL_VERTEX_STRIDE = ComputeTrailVertexOffset.WORDS * Uint32Array.BYTES_PER_ELEMENT;
 
 const ComputeTrailShaderFeature = {
     WIDTH_SPLINE: 1 << 0,
@@ -72,7 +61,6 @@ const ComputeTrailShaderFeature = {
 
 const TRAIL_SHADERS: ReadonlyArray<{ name: string; singleGroup?: boolean }> = [
     { name: 'clear' },
-    { name: 'reset-map' },
     { name: 'map-live' },
     { name: 'update-history' },
     { name: 'scan-counts' },
@@ -145,62 +133,29 @@ export function compileParticleComputeTrail (
 }
 
 const TRAIL_RESOURCES = [
-    'TrailParams', 'SimulationState', 'SimulationCounters', 'TrailControl', 'TrailHistory', 'TrailModules', 'TrailVertices', 'TrailIndices',
+    'TrailParams', 'SimulationState', 'SimulationCounters', 'TrailControl', 'TrailHistory', 'TrailModules', 'TrailIndices',
 ] as const;
 
-interface TrailShared extends ParticleComputeBindingLayout<typeof TRAIL_RESOURCES[number]> {
-    readonly dummyState: Buffer;
-    readonly dummyCounters: Buffer;
-}
+type TrailShared = ParticleComputeBindingLayout<typeof TRAIL_RESOURCES[number]>;
 
 const sharedTrailResources = new WeakMap<Device, TrailShared>();
 
 function getSharedTrailResources (device: Device): TrailShared {
     const existing = sharedTrailResources.get(device);
     if (existing) return existing;
+
     const program = getParticleComputeProgram(device, 'trail', 'clear');
     const layout = getParticleComputeBindingLayout(program, TRAIL_RESOURCES);
-    const allocated: Disposable[] = [];
-    const own = <T extends Disposable>(value: T): T => {
-        allocated.push(value);
-        return value;
-    };
-    try {
-        const dummyState = own(device.createBuffer(new BufferInfo(
-            BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_DST,
-            MemoryUsageBit.DEVICE,
-            PARTICLE_COMPUTE_STATE_STRIDE,
-            4,
-        )));
-        const dummyCounters = own(device.createBuffer(new BufferInfo(
-            BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_DST,
-            MemoryUsageBit.DEVICE,
-            16,
-            4,
-        )));
-        const shared: TrailShared = { ...layout, dummyState, dummyCounters };
-        for (const kernel of TRAIL_SHADERS) {
-            getParticleComputeProgram(device, 'trail', kernel.name);
-        }
-        sharedTrailResources.set(device, shared);
-        return shared;
-    } catch (error) {
-        for (let i = allocated.length - 1; i >= 0; --i) {
-            allocated[i].destroy();
-        }
-        throw error;
+    for (const kernel of TRAIL_SHADERS) {
+        getParticleComputeProgram(device, 'trail', kernel.name);
     }
+    sharedTrailResources.set(device, layout);
+    return layout;
 }
 
 /**
  * @engineInternal
- * GPU history and geometry for the existing Particles/Stretch trail module.
- *
- * Main state must use the 176-byte ParticleState ABI: identity.y is a unique live
- * handle in [0,capacity), identity.z changes on handle reuse; counters[0] is live count.
- * Dead particles immediately release their trail. A full history ring drops its
- * oldest point and increments control word 5, an explicit quality-budget overflow.
- * This bounded history does not promise the CPU implementation's unbounded growth.
+ * GPU history and pulled vertex state for the Particles/Stretch trail module.
  */
 export class ParticleComputeTrail {
     public static readonly MAX_POINTS = 4096;
@@ -210,7 +165,8 @@ export class ParticleComputeTrail {
         readonly groups: number;
         readonly groupDispatch: DispatchInfo;
         readonly controlBytes: number;
-        readonly sizes: readonly [number, number, number];
+        readonly historyBytes: number;
+        readonly indexBytes: number;
     } {
         validateParticleComputeCapacity(capacity);
         if (!Number.isInteger(maxPoints) || maxPoints < 1 || maxPoints > ParticleComputeTrail.MAX_POINTS) {
@@ -218,83 +174,80 @@ export class ParticleComputeTrail {
         }
         const groups = Math.ceil(capacity / PARTICLE_COMPUTE_WORKGROUP_SIZE);
         const groupDispatch = createParticleComputeDispatch(device, groups);
-        const sizes: readonly [number, number, number] = [
-            capacity * maxPoints * 48,
-            capacity * (maxPoints + 1) * 2 * TRAIL_VERTEX_STRIDE,
-            capacity * maxPoints * 6 * 4,
-        ];
-        const names = ['Compute trail history', 'Compute trail vertices', 'Compute trail indices'];
-        sizes.forEach((size, index) => validateParticleComputeBuffer(device, size, names[index]));
-        // One map word and one metadata record per particle follow the group sums.
+        const historyBytes = capacity * maxPoints * 48;
+        const indexBytes = capacity * maxPoints * 6 * 4;
+        validateParticleComputeBuffer(device, historyBytes, 'Compute trail history');
+        validateParticleComputeBuffer(device, indexBytes, 'Compute trail indices');
         const controlWords = ComputeTrailControlOffset.HEADER_WORDS + groups + capacity * (1 + ComputeTrailMetaOffset.WORDS);
         const controlBytes = controlWords * Uint32Array.BYTES_PER_ELEMENT;
         validateParticleComputeBuffer(device, controlBytes, 'Compute trail control');
-        return { groups, groupDispatch, sizes, controlBytes };
+        return { groups, groupDispatch, controlBytes, historyBytes, indexBytes };
     }
 
     private readonly _owned: Disposable[] = [];
-    private readonly _stateSets: ParticleComputeStateSets;
     private readonly _shared: TrailShared;
+    private readonly _state: Buffer;
+    private readonly _counters: Buffer;
     private readonly _paramFloats = new Float32Array(24);
     private readonly _paramWords = new Uint32Array(this._paramFloats.buffer);
     private readonly _groups: number;
     private readonly _groupDispatch: DispatchInfo;
+    private readonly _mapDispatch: DispatchInfo;
     private readonly _singleDispatch = new DispatchInfo(1, 1, 1);
     private _compiled: CompiledParticleComputeTrail;
     private _params!: Buffer;
     private _moduleData!: Buffer;
     private _control!: Buffer;
     private _history!: Buffer;
-    private _vertices!: Buffer;
     private _indices!: Buffer;
-    private _clearSet!: DescriptorSet;
+    private _set!: DescriptorSet;
+    private readonly _boundPasses = new Map<Pass, Array<{ binding: number; buffer: Buffer }>>();
     private _mayHaveHistory = false;
     private _destroyed = false;
     private _tick = 0;
 
     public constructor (
         private readonly _device: Device,
-        public readonly capacity: number,
+        private readonly _simulation: ParticleComputeSimulation,
         public readonly maxPoints: number,
         compiled: CompiledParticleComputeTrail = compileParticleComputeTrail(),
     ) {
-        const device = _device;
-        if (device.gfxAPI !== API.WEBGPU) {
+        if (_device.gfxAPI !== API.WEBGPU) {
             throw new Error('ParticleComputeTrail requires WebGPU');
         }
-        const { groups, groupDispatch, sizes, controlBytes } = ParticleComputeTrail.validateBudget(device, capacity, maxPoints);
+        const { capacity } = _simulation;
+        this._state = _simulation.stateBuffer;
+        this._counters = _simulation.counterBuffer;
+        const { groups, groupDispatch, controlBytes, historyBytes, indexBytes } = ParticleComputeTrail.validateBudget(_device, capacity, maxPoints);
         this._groups = groups;
         this._groupDispatch = groupDispatch;
+        this._mapDispatch = groups === 1 ? this._singleDispatch : new DispatchInfo(0, 0, 0, _simulation.liveDispatchBuffer);
         this._compiled = compiled;
-        validateParticleComputeBuffer(device, compiled.data.byteLength, 'Compute trail modules');
+        validateParticleComputeBuffer(_device, compiled.data.byteLength, 'Compute trail modules');
 
-        this._shared = getSharedTrailResources(device);
-        const { bindings } = this._shared;
-        this._stateSets = new ParticleComputeStateSets((state, counters) => {
-            const set = this._createBaseSet(state, counters);
-            this._owned.push(set);
-            return set;
-        }, bindings.SimulationState, bindings.SimulationCounters);
-
+        this._shared = getSharedTrailResources(_device);
         const own = <T extends Disposable>(value: T): T => {
             this._owned.push(value);
             return value;
         };
         const buffer = (size: number, usage: BufferUsageBit, stride = 4): Buffer => {
             const flags = usage | BufferUsageBit.TRANSFER_DST | BufferUsageBit.TRANSFER_SRC;
-            return own(device.createBuffer(new BufferInfo(flags, MemoryUsageBit.DEVICE, size, stride)));
+            return own(_device.createBuffer(new BufferInfo(flags, MemoryUsageBit.DEVICE, size, stride)));
         };
 
         try {
             this._params = buffer(this._paramWords.byteLength, BufferUsageBit.UNIFORM);
             this._control = buffer(controlBytes, BufferUsageBit.STORAGE | BufferUsageBit.INDIRECT);
-            this._history = buffer(sizes[0], BufferUsageBit.STORAGE, 48);
-            this._vertices = buffer(sizes[1], BufferUsageBit.STORAGE | BufferUsageBit.VERTEX, TRAIL_VERTEX_STRIDE);
-            this._indices = buffer(sizes[2], BufferUsageBit.STORAGE | BufferUsageBit.INDEX, 4);
+            this._history = buffer(historyBytes, BufferUsageBit.STORAGE, 48);
+            this._indices = buffer(indexBytes, BufferUsageBit.STORAGE | BufferUsageBit.INDEX, 4);
             this._moduleData = buffer(compiled.data.byteLength, BufferUsageBit.STORAGE);
             this._moduleData.update(compiled.data);
-            this._clearSet = own(this._createBaseSet(this._shared.dummyState, this._shared.dummyCounters));
+            this._set = own(_device.createDescriptorSet(new DescriptorSetInfo(this._shared.setLayout)));
+            const buffers = [this._params, this._state, this._counters, this._control, this._history, this._moduleData, this._indices];
+            TRAIL_RESOURCES.forEach((name, i) => this._set.bindBuffer(this._shared.bindings[name], buffers[i]));
+            this._set.update();
             this._paramWords.set([capacity, maxPoints, this._groups, 0]);
+            this._params.update(this._paramWords.buffer);
             this.clear();
         } catch (error) {
             this.destroy();
@@ -302,17 +255,8 @@ export class ParticleComputeTrail {
         }
     }
 
-    private _createBaseSet (state: Buffer, counters: Buffer): DescriptorSet {
-        const set = this._device.createDescriptorSet(new DescriptorSetInfo(this._shared.setLayout));
-        const buffers = [this._params, state, counters, this._control, this._history, this._moduleData, this._vertices, this._indices];
-        TRAIL_RESOURCES.forEach((name, index) => set.bindBuffer(this._shared.bindings[name], buffers[index]));
-        set.update();
-        return set;
-    }
-
-    public get vertexBuffer (): Buffer {
-        this._assertAlive();
-        return this._vertices;
+    public get capacity (): number {
+        return this._simulation.capacity;
     }
 
     public get indexBuffer (): Buffer {
@@ -326,10 +270,38 @@ export class ParticleComputeTrail {
         return this._control;
     }
 
+    public bindDrawBuffers (passes: readonly Pass[]): void {
+        this._assertAlive();
+        const library = cclegacy.rendering?.programLib as ProgramLibrary | undefined;
+        if (!library) return;
+
+        const buffers: Record<string, Buffer> = {
+            TrailDrawParams: this._params,
+            TrailDrawState: this._state,
+            TrailDrawControl: this._control,
+            TrailDrawHistory: this._history,
+        };
+        for (const pass of passes) {
+            const info = library.getShaderInfo(pass.phaseID, pass.program);
+            const bindings: Array<{ binding: number; buffer: Buffer }> = [];
+            for (const entry of [...info.blocks, ...info.buffers]) {
+                const buffer = buffers[entry.name];
+                if (buffer) {
+                    pass.descriptorSet.bindBuffer(entry.binding, buffer);
+                    bindings.push({ binding: entry.binding, buffer });
+                }
+            }
+            if (bindings.length > 0) {
+                this._boundPasses.set(pass, bindings);
+            }
+            pass.descriptorSet.update();
+        }
+    }
+
     public configure (compiled: CompiledParticleComputeTrail): void {
         this._assertAlive();
         validateParticleComputeBuffer(this._device, compiled.data.byteLength, 'Compute trail modules');
-        flushParticleComputeCommands(this._device);
+        flushParticleComputeCommands(this._device, this._state);
         this._compiled = compiled;
         if (this._moduleData.size !== compiled.data.byteLength) {
             const next = this._device.createBuffer(new BufferInfo(
@@ -341,34 +313,24 @@ export class ParticleComputeTrail {
             const old = this._moduleData;
             this._owned[this._owned.indexOf(old)] = next;
             this._moduleData = next;
-            const moduleBinding = this._shared.bindings.TrailModules;
-            this._clearSet.bindBuffer(moduleBinding, next);
-            this._clearSet.update();
-            for (const set of this._stateSets.sets) {
-                set.bindBuffer(moduleBinding, next);
-                set.update();
-            }
+            this._set.bindBuffer(this._shared.bindings.TrailModules, next);
+            this._set.update();
             old.destroy();
         }
         this._moduleData.update(compiled.data);
     }
 
     public update (
-        state: Buffer,
-        counters: Buffer,
         dt: number,
         worldMatrix: Readonly<Mat4> = Mat4.IDENTITY,
         systemTime = 0,
         simulationSpace = ParticleSpace.World,
-        activeBound = this.capacity,
     ): void {
         this._assertAlive();
-        if (state.size < this.capacity * PARTICLE_COMPUTE_STATE_STRIDE || counters.size < 4) {
-            throw new RangeError(`Trail requires the full ${PARTICLE_COMPUTE_STATE_STRIDE}-byte particle state buffer`);
-        }
         if (simulationSpace !== ParticleSpace.Local && simulationSpace !== ParticleSpace.World) {
             throw new Error('Unsupported trail simulation space');
         }
+        const activeBound = this._simulation.activeBound;
         const source = this._compiled.lifeTime;
         const lifetime = typeof source === 'number' ? source : source.evaluate(systemTime, 1);
 
@@ -390,9 +352,9 @@ export class ParticleComputeTrail {
             Mat4.toArray(floats, worldMatrix, 8);
         }
 
-        const set = this._stateSets.acquire(state, counters);
-        const liveGroups = clampedLive > 0 ? Math.ceil(clampedLive / PARTICLE_COMPUTE_WORKGROUP_SIZE) : 0;
-        this._submit(set, 1, TRAIL_SHADERS.length, liveGroups);
+        prepareParticleComputeWrite(this._device, this._state, this);
+        this._params.update(this._paramWords.buffer);
+        this._submit();
     }
 
     /** Reset with the particle system's clear/reset; does not upload history or wait for the GPU. */
@@ -400,63 +362,64 @@ export class ParticleComputeTrail {
         this._assertAlive();
         this._tick = 0;
         this._mayHaveHistory = false;
-        this._paramFloats[6] = 0;
-        this._submit(this._clearSet, 0, 1);
+        this._clear(false);
     }
 
     /** Disable/reenable keeps particle birth-delay progress, as CPU TrailModule.onDisable does. */
     public clearHistory (): void {
         this._assertAlive();
         this._mayHaveHistory = false;
-        const floats = this._paramFloats;
-        const time = floats[6];
-        floats[6] = -1;
-        this._submit(this._clearSet, 0, 1);
-        floats[6] = time;
+        this._clear(true);
     }
 
-    private _submit (set: DescriptorSet, start: number, end: number, liveGroups = this._groups): void {
-        const mapLiveDispatch = liveGroups === 0 ? null
-            : liveGroups === this._groups ? this._groupDispatch : createParticleComputeDispatch(this._device, liveGroups);
+    private _clear (keepDelay: boolean): void {
+        const { pipeline } = getParticleComputeProgram(this._device, 'trail', 'clear', { CC_PARTICLE_KEEP_TRAIL_DELAY: keepDelay });
+        runParticleComputePass(this._device, 'trail', this._state, null, [{
+            pipeline,
+            slot: this._shared.setIndex,
+            set: this._set,
+            info: this._groupDispatch,
+        }]);
+    }
+
+    private _submit (): void {
         const feature = ComputeTrailShaderFeature;
         const features = this._compiled.data[ComputeTrailOffset.SHADER_FEATURES] | 0;
-        const pipelines: PipelineState[] = [];
-        for (let i = start; i < end; ++i) {
-            const kernel = TRAIL_SHADERS[i];
+        const commands: ComputeCommand[] = [];
+        for (const kernel of TRAIL_SHADERS) {
+            if (kernel.name === 'clear' || (this._groups === 1 && (kernel.name === 'scan-sums' || kernel.name === 'map-live'))) {
+                continue;
+            }
             const defines: MacroRecord = kernel.name === 'update-history' || kernel.name === 'emit-geometry' ? {
                 CC_PARTICLE_HAS_SPLINE: Boolean(features & feature.WIDTH_SPLINE),
                 CC_PARTICLE_HAS_GRADIENT: Boolean(features & (kernel.name === 'update-history'
                     ? feature.COLOR_OVERTIME_GRADIENT : feature.COLOR_OVER_TRAIL_GRADIENT)),
             } : {};
-            pipelines.push(getParticleComputeProgram(this._device, 'trail', kernel.name, defines).pipeline);
+            const { pipeline } = getParticleComputeProgram(this._device, 'trail', kernel.name, defines);
+            const info = kernel.name === 'map-live' ? this._mapDispatch : kernel.singleGroup ? this._singleDispatch : this._groupDispatch;
+            commands.push({ pipeline, set: this._set, slot: this._shared.setIndex, info });
         }
-        runParticleComputePass(this._device, this, () => {
-            this._params.update(this._paramWords.buffer);
-        }, (cmd) => {
-            for (let i = start; i < end; ++i) {
-                const pipeline = pipelines[i - start];
-                const kernel = TRAIL_SHADERS[i];
-                if (kernel.name === 'map-live') {
-                    if (!mapLiveDispatch) {
-                        continue;
-                    }
-                    cmd.bindPipelineState(pipeline);
-                    cmd.bindDescriptorSet(this._shared.setIndex, set);
-                    cmd.dispatch(mapLiveDispatch);
-                    continue;
-                }
-                cmd.bindPipelineState(pipeline);
-                cmd.bindDescriptorSet(this._shared.setIndex, set);
-                cmd.dispatch(kernel.singleGroup ? this._singleDispatch : this._groupDispatch);
-            }
-        });
+        runParticleComputePass(this._device, 'trail', this._state, this, commands);
     }
 
     public destroy (): void {
         if (this._destroyed) return;
+
         this._destroyed = true;
-        flushParticleComputeCommands(this._device);
-        this._stateSets.clear();
+        flushParticleComputeCommands(this._device, this._state);
+        for (const [pass, bindings] of this._boundPasses) {
+            const set = pass.descriptorSet;
+            if (!set || !set.layout || typeof set.getBuffer !== 'function') {
+                continue;
+            }
+            const passBuffers = (pass as unknown as { _buffers?: Buffer[] })._buffers;
+            for (const { binding, buffer } of bindings) {
+                if (set.getBuffer(binding) === buffer) {
+                    set.bindBuffer(binding, passBuffers?.[binding] ?? null!);
+                }
+            }
+        }
+        this._boundPasses.clear();
         for (let i = this._owned.length - 1; i >= 0; --i) {
             this._owned[i].destroy();
         }

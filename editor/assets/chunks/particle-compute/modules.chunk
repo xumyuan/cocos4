@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
 #pragma define-meta CC_PARTICLE_HAS_NOISE
-#include <particle-compute/common/curves>
+#include <particle-compute/curves>
 
 // Keep in sync with ParticleModuleRandSeed in cocos/particle/enum.ts.
 const uint PARTICLE_LIMIT_RANDOM_SEED_OFFSET = 23541u;

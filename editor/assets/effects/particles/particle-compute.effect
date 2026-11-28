@@ -1,0 +1,1193 @@
+// Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
+
+CCEffect %{
+  editor:
+    hide: true
+  techniques:
+  - passes:
+    - compute: simulation-initialize
+      pass: particle-compute-simulation
+      phase: initialize
+    - compute: simulation-prepare
+      pass: particle-compute-simulation
+      phase: prepare
+    - compute: simulation-spawn
+      pass: particle-compute-simulation
+      phase: spawn
+    - compute: simulation-update
+      pass: particle-compute-simulation
+      phase: update
+    - compute: simulation-scan-sums
+      pass: particle-compute-simulation
+      phase: scan-sums
+    - compute: simulation-scan-add
+      pass: particle-compute-simulation
+      phase: scan-add
+    - compute: simulation-scatter
+      pass: particle-compute-simulation
+      phase: scatter
+    - compute: trail-clear
+      pass: particle-compute-trail
+      phase: clear
+    - compute: trail-map-live
+      pass: particle-compute-trail
+      phase: map-live
+    - compute: trail-update-history
+      pass: particle-compute-trail
+      phase: update-history
+    - compute: trail-scan-counts
+      pass: particle-compute-trail
+      phase: scan-counts
+    - compute: trail-scan-sums
+      pass: particle-compute-trail
+      phase: scan-sums
+    - compute: trail-emit-geometry
+      pass: particle-compute-trail
+      phase: emit-geometry
+    - compute: render-prepare
+      pass: particle-compute-render
+      phase: prepare
+}%
+
+CCProgram compute-common %{
+uint ccParticleGroupIndex() {
+    return gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+}
+
+uint ccParticleInvocationIndex() {
+    return ccParticleGroupIndex() * 64u + gl_LocalInvocationID.x;
+}
+}%
+
+CCProgram simulation-common %{
+layout(local_size_x = 64) in;
+#include <compute-common>
+#include <particle-compute/layout>
+
+#pragma rate FrameParams pass
+layout(std140) uniform FrameParams {
+    uvec4 counts;
+    vec4 gravityDt;
+    vec4 timeInfo;
+    uvec4 simMeta;
+    uvec4 scratchOffsets;
+    uvec4 identityOffsets;
+    uvec4 scanParams;
+};
+
+#pragma rate StateBuffer pass
+layout(std430) buffer StateBuffer {
+    ParticleState states[];
+};
+
+#pragma rate Control pass
+layout(std430) buffer Control {
+    uint control[];
+};
+
+#pragma rate BirthWords pass
+layout(std430) readonly buffer BirthWords {
+    uint birthWords[];
+};
+
+#pragma rate ModuleWords pass
+layout(std430) readonly buffer ModuleWords {
+    float moduleWords[];
+};
+
+uint particleGroups(uint particlesCount) {
+    return particlesCount / 64u + uint(particlesCount % 64u != 0u);
+}
+
+uvec3 particleDispatch(uint groups) {
+    uint x = min(groups, max(simMeta.w, 1u));
+    return uvec3(x, groups == 0u ? 1u : (groups - 1u) / max(x, 1u) + 1u, 1u);
+}
+
+uint scanItems() {
+    uint count = particleGroups(control[PARTICLE_SIM_CTRL_ACTIVE_COUNT]);
+    for (uint level = 0u; level < scanParams.x; ++level) {
+        count = particleGroups(count);
+    }
+    return count;
+}
+
+#ifdef CC_WRITE_LIVE_DISPATCH
+#pragma rate LiveDispatch pass
+layout(std430) buffer LiveDispatch {
+    uint liveArgs[];
+};
+
+void publishLive(uint survivors) {
+    control[PARTICLE_SIM_CTRL_SURVIVOR_COUNT] = survivors;
+    control[PARTICLE_SIM_CTRL_FREE_COUNT] = control[PARTICLE_SIM_CTRL_FREE_TOP_AFTER] + control[PARTICLE_SIM_CTRL_ACTIVE_COUNT] - survivors;
+    control[PARTICLE_SIM_CTRL_EMITTED_TOTAL] += control[PARTICLE_SIM_CTRL_ACCEPTED];
+    control[PARTICLE_SIM_CTRL_LIVE_COUNT] = survivors;
+
+    uint previous = control[PARTICLE_SIM_CTRL_ALIVE_OFFSET];
+    control[PARTICLE_SIM_CTRL_ALIVE_OFFSET] = control[PARTICLE_SIM_CTRL_NEXT_ALIVE_OFFSET];
+    control[PARTICLE_SIM_CTRL_NEXT_ALIVE_OFFSET] = previous;
+
+    uvec3 dims = particleDispatch(max(1u, particleGroups(survivors)));
+    liveArgs[0] = dims.x;
+    liveArgs[1] = dims.y;
+    liveArgs[2] = dims.z;
+}
+#endif
+
+float ccModuleData(uint index) {
+    return moduleWords[index];
+}
+
+float birthRead(uint base, uint offset) {
+    return uintBitsToFloat(birthWords[base + offset]);
+}
+}%
+
+CCProgram simulation-initialize %{
+precision highp float;
+#define CC_WRITE_LIVE_DISPATCH 1
+#include <simulation-common>
+
+#pragma rate WorkDispatch pass
+layout(std430) buffer WorkDispatch {
+    uint workArgs[];
+};
+
+void main() {
+    uint i = ccParticleInvocationIndex();
+    if (i >= counts.x) return;
+
+    control[scratchOffsets.z + i] = i;
+    control[identityOffsets.x + i] = 0u;
+    if (timeInfo.z < 0.5) {
+        control[identityOffsets.w + i] = 0u;
+    }
+
+    if (i == 0u) {
+        uint arc = control[PARTICLE_SIM_CTRL_ARC_TOTAL];
+        uint last = control[PARTICLE_SIM_CTRL_ARC_LAST_TIME];
+
+        for (uint j = 0u; j < PARTICLE_SIM_CTRL_HEADER_WORDS; ++j) {
+            control[j] = 0u;
+        }
+
+        control[PARTICLE_SIM_CTRL_ALIVE_OFFSET] = scratchOffsets.w;
+        control[PARTICLE_SIM_CTRL_NEXT_ALIVE_OFFSET] = identityOffsets.y;
+        control[PARTICLE_SIM_CTRL_FREE_COUNT] = counts.x;
+        control[PARTICLE_SIM_CTRL_ARC_TOTAL] = timeInfo.z > 0.5 ? arc : 0u;
+        control[PARTICLE_SIM_CTRL_ARC_LAST_TIME] = timeInfo.z > 0.5 ? last : floatBitsToUint(timeInfo.y);
+
+        workArgs[0] = 0u;
+        workArgs[1] = 1u;
+        workArgs[2] = 1u;
+        liveArgs[0] = 1u;
+        liveArgs[1] = 1u;
+        liveArgs[2] = 1u;
+    }
+}
+}%
+
+CCProgram simulation-prepare %{
+precision highp float;
+#define CC_WRITE_LIVE_DISPATCH 1
+#include <simulation-common>
+
+#pragma rate WorkDispatch pass
+layout(std430) buffer WorkDispatch {
+    uint workArgs[];
+};
+
+void writeDispatch(uint slot, uint groups) {
+    uvec3 dims = particleDispatch(groups);
+    workArgs[slot] = dims.x;
+    workArgs[slot + 1u] = dims.y;
+    workArgs[slot + 2u] = dims.z;
+}
+
+void main() {
+    if (ccParticleInvocationIndex() != 0u) return;
+
+    uint accepted = min(counts.y, counts.x - control[PARTICLE_SIM_CTRL_LIVE_COUNT]);
+    control[PARTICLE_SIM_CTRL_ACCEPTED] = accepted;
+    control[PARTICLE_SIM_CTRL_ACTIVE_COUNT] = control[PARTICLE_SIM_CTRL_LIVE_COUNT] + accepted;
+    control[PARTICLE_SIM_CTRL_SURVIVOR_COUNT] = 0u;
+    control[PARTICLE_SIM_CTRL_FREE_TOP_BEFORE] = control[PARTICLE_SIM_CTRL_FREE_COUNT];
+    control[PARTICLE_SIM_CTRL_FREE_TOP_AFTER] = control[PARTICLE_SIM_CTRL_FREE_COUNT] - accepted;
+
+    uint groupCount = particleGroups(control[PARTICLE_SIM_CTRL_ACTIVE_COUNT]);
+    writeDispatch(0u, groupCount);
+    uint items = groupCount;
+    for (uint level = 0u; level < counts.w; ++level) {
+        uint groups = particleGroups(items);
+        writeDispatch(3u + level * 6u, groups);
+        writeDispatch(6u + level * 6u, groups > 1u ? groups : 0u);
+        items = groups > 1u ? groups : 0u;
+    }
+    if (groupCount == 0u) {
+        publishLive(0u);
+    }
+
+    float total = uintBitsToFloat(control[PARTICLE_SIM_CTRL_ARC_TOTAL]);
+    float last = uintBitsToFloat(control[PARTICLE_SIM_CTRL_ARC_LAST_TIME]);
+
+    for (uint batch = 0u; batch < counts.z; ++batch) {
+        uint header = batch * PARTICLE_BIRTH_BATCH_HEADER_WORDS;
+        uint begin = birthWords[header + PARTICLE_BIRTH_BATCH_BEGIN];
+        uint end = birthWords[header + PARTICLE_BIRTH_BATCH_END];
+        uint snapshot = birthWords[header + PARTICLE_BIRTH_BATCH_SNAPSHOT];
+        float angle = 0.0;
+
+        if (begin < accepted && end > begin && birthRead(snapshot, PARTICLE_BIRTH_SHAPE_ENABLED) > 0.5) {
+            float now = birthRead(snapshot, PARTICLE_BIRTH_TIME);
+            uint mode = uint(birthRead(snapshot, PARTICLE_BIRTH_ARC_MODE));
+            uint shape = uint(birthRead(snapshot, PARTICLE_BIRTH_SHAPE_TYPE));
+
+            if ((shape == PARTICLE_SHAPE_CIRCLE || shape == PARTICLE_SHAPE_CONE) && mode != PARTICLE_ARC_MODE_RANDOM) {
+                total += 6.28318530718 * birthRead(snapshot, PARTICLE_BIRTH_ARC_SPEED) * (now - last);
+                angle = total;
+
+                float arc = birthRead(snapshot, PARTICLE_BIRTH_ARC);
+                float spread = birthRead(snapshot, PARTICLE_BIRTH_ARC_SPREAD);
+
+                if (arc > 0.0) {
+                    if (spread != 0.0) {
+                        angle = floor(angle / (arc * spread)) * arc * spread;
+                    }
+                    angle = mode == PARTICLE_ARC_MODE_PING_PONG ? arc - abs(mod(angle, 2.0 * arc) - arc) : mod(angle, arc);
+                } else {
+                    angle = 0.0;
+                }
+            }
+            last = now;
+        }
+
+        control[identityOffsets.z + batch] = floatBitsToUint(angle);
+    }
+
+    control[PARTICLE_SIM_CTRL_ARC_TOTAL] = floatBitsToUint(total);
+    control[PARTICLE_SIM_CTRL_ARC_LAST_TIME] = floatBitsToUint(last);
+}
+}%
+
+CCProgram simulation-spawn %{
+precision highp float;
+#include <simulation-common>
+#include <particle-compute/modules>
+
+vec3 birthVec3(uint base, uint offset) {
+    return vec3(birthRead(base, offset), birthRead(base, offset + 1u), birthRead(base, offset + 2u));
+}
+
+vec4 birthVec4(uint base, uint offset) {
+    return vec4(birthVec3(base, offset), birthRead(base, offset + 3u));
+}
+
+uint birthHash(uint v) {
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    return v ^ (v >> 16u);
+}
+
+float birthRandom(inout uint seed) {
+    seed = birthHash(seed + 0x9e3779b9u);
+    return float(seed >> 8u) / 16777216.0;
+}
+
+vec3 birthNormal(vec3 v) {
+    float n = length(v);
+    return n > 0.0 ? v / n : vec3(0.0);
+}
+
+vec3 birthRotate(vec4 q, vec3 v) {
+    return dot(q, q) * v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+vec4 birthMultiply(vec4 a, vec4 b) {
+    return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+vec4 birthEuler(vec3 e) {
+    vec3 s = sin(e * 0.5);
+    vec3 c = cos(e * 0.5);
+    return vec4(
+        s.x * c.y * c.z + c.x * s.y * s.z,
+        c.x * s.y * c.z + s.x * c.y * s.z,
+        c.x * c.y * s.z - s.x * s.y * c.z,
+        c.x * c.y * c.z - s.x * s.y * s.z
+    );
+}
+
+vec3 birthToEuler(vec4 q) {
+    float t = q.x * q.y + q.z * q.w;
+    if (t > 0.499999) return vec3(0.0, 2.0 * atan(q.x, q.w), 1.5707963268);
+    if (t < -0.499999) return vec3(0.0, -2.0 * atan(q.x, q.w), -1.5707963268);
+
+    return vec3(
+        atan(2.0 * q.x * q.w - 2.0 * q.y * q.z, 1.0 - 2.0 * q.x * q.x - 2.0 * q.z * q.z),
+        atan(2.0 * q.y * q.w - 2.0 * q.x * q.z, 1.0 - 2.0 * q.y * q.y - 2.0 * q.z * q.z),
+        asin(clamp(2.0 * t, -1.0, 1.0))
+    );
+}
+
+vec4 birthAlign(vec3 d) {
+    d = birthNormal(d);
+    float dotValue = -d.z;
+    if (dotValue < -0.999999) return vec4(0.0, 1.0, 0.0, 0.0);
+    if (dotValue > 0.999999) return vec4(0.0, 0.0, 0.0, 1.0);
+
+    return normalize(vec4(cross(vec3(0.0, 0.0, -1.0), d), 1.0 + dotValue));
+}
+
+ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, uint generation, float arcAngle) {
+    uint randomState = randomKey;
+    float initialRand = birthRandom(randomState);
+    vec3 pos = vec3(0.0);
+    vec3 dir = vec3(0.0, 0.0, -1.0);
+
+    bool shaped = birthRead(birthBase, PARTICLE_BIRTH_SHAPE_ENABLED) > 0.5;
+    if (shaped) {
+        uint shape = uint(birthRead(birthBase, PARTICLE_BIRTH_SHAPE_TYPE));
+        uint emitLocation = uint(birthRead(birthBase, PARTICLE_BIRTH_EMIT_FROM));
+        float radius = birthRead(birthBase, PARTICLE_BIRTH_RADIUS);
+        float thickness = birthRead(birthBase, PARTICLE_BIRTH_RADIUS_THICKNESS);
+
+        if (shape == PARTICLE_SHAPE_BOX) {
+            pos = vec3(birthRandom(randomState), birthRandom(randomState), birthRandom(randomState)) - 0.5;
+            if (emitLocation == PARTICLE_EMIT_FROM_EDGE || emitLocation == PARTICLE_EMIT_FROM_SHELL) {
+                uint axis = min(uint(birthRandom(randomState) * 3.0), 2u);
+                pos[axis] = birthRandom(randomState) < 0.5 ? -0.5 : 0.5;
+                if (emitLocation == PARTICLE_EMIT_FROM_EDGE) {
+                    uint axis2 = (axis + 1u + uint(birthRandom(randomState) * 2.0)) % 3u;
+                    pos[axis2] = birthRandom(randomState) < 0.5 ? -0.5 : 0.5;
+                }
+
+                vec3 boxT = birthVec3(birthBase, PARTICLE_BIRTH_BOX_THICKNESS);
+                vec3 offset = (vec3(birthRandom(randomState), birthRandom(randomState), birthRandom(randomState)) * 2.0 - 1.0) * max(boxT, vec3(0.0)) * 0.5;
+                pos = clamp(pos + offset, vec3(-0.5), vec3(0.5));
+            }
+        } else if (shape == PARTICLE_SHAPE_CIRCLE || shape == PARTICLE_SHAPE_CONE) {
+            uint arcMode = uint(birthRead(birthBase, PARTICLE_BIRTH_ARC_MODE));
+            float theta = arcMode == PARTICLE_ARC_MODE_RANDOM ? birthRandom(randomState) * birthRead(birthBase, PARTICLE_BIRTH_ARC) : arcAngle;
+            float r = mix(radius * (1.0 - thickness), radius, birthRandom(randomState));
+            vec2 unit = vec2(cos(theta), sin(theta));
+            pos = vec3(unit * r, 0.0);
+            if (shape == PARTICLE_SHAPE_CIRCLE) {
+                dir = birthNormal(pos);
+            } else {
+                float angle = birthRead(birthBase, PARTICLE_BIRTH_ANGLE);
+                if (emitLocation == PARTICLE_EMIT_FROM_SHELL) {
+                    pos = vec3(unit * radius, 0.0);
+                    dir = birthNormal(vec3(unit * sin(angle), -cos(angle)));
+                } else {
+                    dir = birthNormal(vec3(pos.xy * sin(angle), -cos(angle) * radius));
+                }
+                if (emitLocation == PARTICLE_EMIT_FROM_VOLUME && abs(dir.z) > 0.000001) {
+                    pos += dir * (birthRead(birthBase, PARTICLE_BIRTH_LENGTH) * birthRandom(randomState) / -dir.z);
+                }
+            }
+        } else {
+            float z = birthRandom(randomState) * 2.0 - 1.0;
+            float theta = birthRandom(randomState) * 6.28318530718;
+            float r = sqrt(max(0.0, 1.0 - z * z));
+            pos = vec3(r * cos(theta), r * sin(theta), z);
+            pos *= emitLocation == PARTICLE_EMIT_FROM_SHELL ? radius : mix(radius * (1.0 - thickness), radius, birthRandom(randomState));
+            if (shape == PARTICLE_SHAPE_HEMISPHERE) {
+                pos.z = -abs(pos.z);
+            }
+            dir = birthNormal(pos);
+        }
+
+        float jitter = birthRead(birthBase, PARTICLE_BIRTH_RANDOM_POSITION_AMOUNT);
+        if (jitter > 0.0) {
+            pos += (vec3(birthRandom(randomState), birthRandom(randomState), birthRandom(randomState)) * 2.0 - 1.0) * jitter;
+        }
+
+        vec4 shapeQ = birthVec4(birthBase, PARTICLE_BIRTH_SHAPE_ROTATION);
+        dir = birthRotate(shapeQ, dir);
+        pos = birthRotate(shapeQ, pos * birthVec3(birthBase, PARTICLE_BIRTH_SCALE)) + birthVec3(birthBase, PARTICLE_BIRTH_POSITION);
+
+        float sphericalDirection = birthRead(birthBase, PARTICLE_BIRTH_SPHERICAL_DIRECTION_AMOUNT);
+        if (sphericalDirection > 0.0) {
+            dir = mix(dir, birthNormal(pos), sphericalDirection);
+        }
+    }
+
+    if (birthRead(birthBase, PARTICLE_BIRTH_WORLD_SPACE) > 0.5) {
+        mat4 world = mat4(
+            birthVec4(birthBase, PARTICLE_BIRTH_WORLD_MATRIX),
+            birthVec4(birthBase, PARTICLE_BIRTH_WORLD_MATRIX_Y),
+            birthVec4(birthBase, PARTICLE_BIRTH_WORLD_MATRIX_Z),
+            birthVec4(birthBase, PARTICLE_BIRTH_WORLD_MATRIX_W)
+        );
+        pos = (world * vec4(pos, 1.0)).xyz;
+        dir = birthRotate(birthVec4(birthBase, PARTICLE_BIRTH_WORLD_ROTATION), dir);
+    }
+
+    float time = birthRead(birthBase, PARTICLE_BIRTH_NORMALIZED_TIME);
+    ccEvaluateParticleCurves(true, time, initialRand, 0u);
+    float life = ccInitialLifetime(time, initialRand) + birthRead(birthBase, PARTICLE_BIRTH_EMIT_DT);
+
+    ParticleState p;
+    p.positionLife = vec4(pos, life);
+    p.velocityLife = vec4(dir * ccInitialSpeed(time, initialRand), life);
+    p.renderVelocity = vec4(p.velocityLife.xyz, 0.0);
+    p.identity = uvec4(uint(birthRandom(randomState) * 233280.0), handle, generation, 0u);
+    ccInitializeParticleModules(p, time, initialRand);
+
+    if (shaped && birthRead(birthBase, PARTICLE_BIRTH_ALIGN_TO_DIRECTION) > 0.5 && dot(dir, dir) > 0.0) {
+        vec3 e = birthToEuler(normalize(birthMultiply(birthAlign(dir), birthEuler(p.rotation.xyz))));
+        p.rotation = vec4(e, 0.0);
+        uint mode = uint(birthRead(birthBase, PARTICLE_BIRTH_RENDER_MODE));
+        if (mode == PARTICLE_RENDER_MODE_STRETCHED_BILLBOARD) {
+            e = vec3(0.0);
+        } else if (mode == PARTICLE_RENDER_MODE_HORIZONTAL_BILLBOARD || mode == PARTICLE_RENDER_MODE_VERTICAL_BILLBOARD) {
+            e = vec3(0.0, 0.0, e.z);
+        }
+        p.startRotation = birthEuler(e);
+    }
+
+    return p;
+}
+
+void main() {
+    uint i = ccParticleInvocationIndex();
+    if (i >= control[PARTICLE_SIM_CTRL_ACCEPTED]) return;
+
+    uint lo = 0u;
+    uint hi = counts.z;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (i < birthWords[mid * PARTICLE_BIRTH_BATCH_HEADER_WORDS + PARTICLE_BIRTH_BATCH_END]) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+
+    if (lo >= counts.z || i < birthWords[lo * PARTICLE_BIRTH_BATCH_HEADER_WORDS + PARTICLE_BIRTH_BATCH_BEGIN]) return;
+
+    uint handle = control[scratchOffsets.z + control[PARTICLE_SIM_CTRL_FREE_TOP_BEFORE] - 1u - i];
+    uint generation = control[identityOffsets.x + handle] + 1u;
+    control[identityOffsets.x + handle] = generation;
+
+    // Keep the original birth stream for existing effects and explicit seeds.
+    uint epochSalt = floatBitsToUint(float(simMeta.y));
+    uint key = birthHash((control[PARTICLE_SIM_CTRL_EMITTED_TOTAL] + i + epochSalt) ^ (simMeta.z & 0xbfffffffu));
+    uint snapshot = birthWords[lo * PARTICLE_BIRTH_BATCH_HEADER_WORDS + PARTICLE_BIRTH_BATCH_SNAPSHOT];
+    ParticleState p = ccSpawnParticle(snapshot, key, handle, generation, uintBitsToFloat(control[identityOffsets.z + lo]));
+
+    // CPU Particle.reset does not clear startRow; retain it across pooled reuse
+    // when Texture initialization is disabled, including clear/restart.
+    if ((uint(ccParam(PARTICLE_MODULE_FLAGS)) & PARTICLE_MODULE_FLAG_TEXTURE) == 0u) {
+        p.startSize.w = uintBitsToFloat(control[identityOffsets.w + handle]);
+    }
+
+    control[identityOffsets.w + handle] = floatBitsToUint(p.startSize.w);
+    states[handle] = p;
+    uint aliveIn = control[PARTICLE_SIM_CTRL_ALIVE_OFFSET];
+    control[aliveIn + control[PARTICLE_SIM_CTRL_LIVE_COUNT] + i] = handle;
+}
+}%
+
+CCProgram simulation-update %{
+precision highp float;
+#define CC_WRITE_LIVE_DISPATCH 1
+#include <simulation-common>
+#include <particle-compute/modules>
+
+shared uint values[64];
+
+void main() {
+    uint i = ccParticleInvocationIndex();
+    uint lane = gl_LocalInvocationID.x;
+    uint group = ccParticleGroupIndex();
+    uint alive = 0u;
+    uint handle = 0u;
+    uint destination = control[PARTICLE_SIM_CTRL_NEXT_ALIVE_OFFSET];
+
+    if (i < control[PARTICLE_SIM_CTRL_ACTIVE_COUNT]) {
+        handle = control[control[PARTICLE_SIM_CTRL_ALIVE_OFFSET] + i];
+        ParticleState p = states[handle];
+
+        // Compensated subtraction limits lifetime drift against the CPU's f64 accumulator.
+        // size.w is simulation-only; all size modules and renderers use size.xyz.
+        float decrement = -gravityDt.w - p.size.w;
+        float remaining = p.positionLife.w + decrement;
+        p.size.w = (remaining - p.positionLife.w) - decrement;
+        p.positionLife.w = remaining;
+
+        if (p.positionLife.w >= 0.0) {
+            ccApplyParticleModules(p, gravityDt.w, timeInfo.x, simMeta.x, gravityDt.xyz);
+            p.positionLife.xyz += p.renderVelocity.xyz * gravityDt.w;
+
+            states[handle] = p;
+            alive = 1u;
+        }
+    }
+
+    // Inactive lanes participate in every barrier, including a padded final workgroup.
+    values[lane] = alive;
+    barrier();
+
+    for (uint step = 1u; step < 64u; step *= 2u) {
+        uint addend = 0u;
+        if (lane >= step) {
+            addend = values[lane - step];
+        }
+        barrier();
+        values[lane] += addend;
+        barrier();
+    }
+
+    if (i < control[PARTICLE_SIM_CTRL_ACTIVE_COUNT]) {
+        uint prefix = values[lane] - alive;
+        if (counts.x <= 64u) {
+            if (alive != 0u) {
+                control[destination + prefix] = handle;
+            } else {
+                control[scratchOffsets.z + control[PARTICLE_SIM_CTRL_FREE_TOP_AFTER] + i - prefix] = handle;
+            }
+        } else {
+            control[scratchOffsets.x + i] = prefix | (alive != 0u ? PARTICLE_PREFIX_ALIVE_BIT : 0u);
+        }
+    }
+
+    if (lane == 63u && group < particleGroups(control[PARTICLE_SIM_CTRL_ACTIVE_COUNT])) {
+        if (counts.x <= 64u) {
+            control[scratchOffsets.y] = 0u;
+            publishLive(values[lane]);
+        } else {
+            control[scratchOffsets.y + group] = values[lane];
+        }
+    }
+}
+}%
+
+CCProgram simulation-scan-sums %{
+precision highp float;
+#define CC_WRITE_LIVE_DISPATCH 1
+#include <simulation-common>
+
+shared uint values[64];
+
+void main() {
+    uint i = ccParticleInvocationIndex();
+    uint lane = gl_LocalInvocationID.x;
+    uint group = ccParticleGroupIndex();
+    uint count = scanItems();
+    uint offset = scanParams.y;
+    uint parentOffset = scanParams.z;
+    uint groupCount = particleGroups(count);
+    uint value = 0u;
+
+    if (i < count) {
+        value = control[offset + i];
+    }
+    values[lane] = value;
+    barrier();
+
+    for (uint step = 1u; step < 64u; step *= 2u) {
+        uint addend = 0u;
+        if (lane >= step) {
+            addend = values[lane - step];
+        }
+        barrier();
+        values[lane] += addend;
+        barrier();
+    }
+
+    if (i < count) {
+        control[offset + i] = values[lane] - value;
+    }
+    if (lane == 63u && group < groupCount) {
+        if (groupCount == 1u) {
+            publishLive(values[63]);
+        } else {
+            control[parentOffset + group] = values[63];
+        }
+    }
+}
+}%
+
+CCProgram simulation-scan-add %{
+precision highp float;
+#include <simulation-common>
+
+void main() {
+    uint i = ccParticleInvocationIndex();
+    if (i >= scanItems()) return;
+
+    uint offset = scanParams.y;
+    uint parentOffset = scanParams.z;
+    control[offset + i] += control[parentOffset + i / 64u];
+}
+}%
+
+CCProgram simulation-scatter %{
+precision highp float;
+#include <simulation-common>
+
+void main() {
+    uint i = ccParticleInvocationIndex();
+    if (i >= control[PARTICLE_SIM_CTRL_ACTIVE_COUNT]) return;
+
+    uint handle = control[control[PARTICLE_SIM_CTRL_NEXT_ALIVE_OFFSET] + i];
+    uint packedPrefix = control[scratchOffsets.x + i];
+    uint dst = (packedPrefix & PARTICLE_PREFIX_VALUE_MASK) + control[scratchOffsets.y + ccParticleGroupIndex()];
+
+    if ((packedPrefix & PARTICLE_PREFIX_ALIVE_BIT) != 0u) {
+        control[control[PARTICLE_SIM_CTRL_ALIVE_OFFSET] + dst] = handle;
+    } else {
+        uint deadSlot = control[PARTICLE_SIM_CTRL_FREE_TOP_AFTER] + i - dst;
+        control[scratchOffsets.z + deadSlot] = handle;
+    }
+}
+}%
+
+CCProgram trail-common %{
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#include <compute-common>
+#include <particle-compute/layout>
+
+struct TrailPoint {
+    vec4 positionAge;
+    vec4 tangentWidth;
+    uvec4 colorDirection;
+};
+
+#pragma rate TrailParams pass
+layout(std140) uniform TrailParams {
+    uvec4 limits;
+    vec4 tick;
+    mat4 world;
+};
+
+#pragma rate SimulationState pass
+layout(std430) readonly buffer SimulationState {
+    ParticleState particles[];
+};
+
+#pragma rate SimulationCounters pass
+layout(std430) readonly buffer SimulationCounters {
+    uint counters[];
+};
+
+#pragma rate TrailControl pass
+layout(std430) buffer TrailControl {
+    uint control[];
+};
+
+#pragma rate TrailHistory pass
+layout(std430) buffer TrailHistory {
+    TrailPoint points[];
+};
+
+#pragma rate TrailModules pass
+layout(std430) readonly buffer TrailModules {
+    float moduleData[];
+};
+
+#pragma rate TrailIndices pass
+layout(std430) buffer TrailIndices {
+    uint indices[];
+};
+
+float ccModuleData(uint i) {
+    return moduleData[i];
+}
+
+#ifdef CC_TRAIL_USE_CURVES
+#include <particle-compute/curves>
+#endif
+
+uint mapBase() {
+    return PARTICLE_TRAIL_CTRL_HEADER_WORDS + limits.z;
+}
+
+uint metaBase(uint handle) {
+    return mapBase() + limits.x + handle * PARTICLE_TRAIL_META_WORDS;
+}
+
+uint pointAt(uint handle, uint head, uint j) {
+    return handle * limits.y + (head + j) % limits.y;
+}
+
+vec3 trailPosition(ParticleState p) {
+    return limits.w != 0u ? (world * vec4(p.positionLife.xyz, 1.0)).xyz : p.positionLife.xyz;
+}
+
+vec3 safeNormalize(vec3 v) {
+    float len = length(v);
+    return len > 0.0 ? v / len : vec3(0.0);
+}
+
+bool nearZero(vec3 v) {
+    return all(lessThanEqual(abs(v), vec3(0.000001)));
+}
+
+uint packColor(vec4 c) {
+    uvec4 bytes = uvec4(roundEven(clamp(c, 0.0, 1.0) * 255.0));
+    return bytes.x | (bytes.y << 8u) | (bytes.z << 16u) | (bytes.w << 24u);
+}
+
+vec4 unpackColor(uint c) {
+    return vec4(c & 255u, (c >> 8u) & 255u, (c >> 16u) & 255u, (c >> 24u) & 255u) / 255.0;
+}
+
+#ifdef CC_TRAIL_USE_CURVES
+float pointWidth(ParticleState p, float age) {
+    float normalized = tick.y > 0.0 ? age / tick.y : (age == 0.0 ? 0.0 : 1.0);
+    return ccCurve(PARTICLE_TRAIL_MOD_WIDTH, normalized, 1.0) * (ccParam(PARTICLE_TRAIL_MOD_WIDTH_FROM_PARTICLE) != 0.0 ? p.size.x : 1.0);
+}
+#endif
+
+uint reverseDirection(vec3 current, TrailPoint previous) {
+    return dot(current, previous.tangentWidth.xyz) < -0.1736481776669303 ? 1u - previous.colorDirection.y : previous.colorDirection.y;
+}
+}%
+
+CCProgram trail-clear %{
+precision highp float;
+#pragma define-meta CC_PARTICLE_KEEP_TRAIL_DELAY
+#include <trail-common>
+
+void main() {
+    uint h = ccParticleInvocationIndex();
+    if (h >= limits.x) return;
+
+    uint m = metaBase(h);
+    uint generation = control[m + PARTICLE_TRAIL_META_GENERATION];
+    uint phase = control[m + PARTICLE_TRAIL_META_PHASE];
+
+    for (uint j = 0u; j < PARTICLE_TRAIL_META_WORDS; ++j) {
+        control[m + j] = 0u;
+    }
+
+#if CC_PARTICLE_KEEP_TRAIL_DELAY
+    // Disabling the trail clears its Map, not Particle.lastLoop/trailDelay.
+    control[m + PARTICLE_TRAIL_META_GENERATION] = generation;
+    control[m + PARTICLE_TRAIL_META_PHASE] = min(phase, 3u);
+#endif
+
+    control[mapBase() + h] = PARTICLE_INVALID_INDEX;
+    if (h < limits.z) {
+        control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + h] = 0u;
+    }
+
+    if (h == 0u) {
+        for (uint j = 0u; j < PARTICLE_TRAIL_CTRL_HEADER_WORDS; ++j) {
+            control[j] = 0u;
+        }
+        control[PARTICLE_TRAIL_CTRL_INSTANCE_COUNT] = 1u;
+    }
+}
+}%
+
+CCProgram trail-map-live %{
+precision highp float;
+#include <trail-common>
+
+void main() {
+    uint i = ccParticleInvocationIndex();
+    if (i == 0u) {
+        control[PARTICLE_TRAIL_CTRL_OVERFLOW] = 0u;
+    }
+    if (i >= min(counters[PARTICLE_SIM_CTRL_LIVE_COUNT], limits.x)) return;
+
+    uint h = counters[counters[PARTICLE_SIM_CTRL_ALIVE_OFFSET] + i];
+    if (h < limits.x) {
+        control[mapBase() + h] = h;
+    }
+}
+}%
+
+CCProgram trail-update-history %{
+precision highp float;
+#define CC_TRAIL_USE_CURVES 1
+#include <trail-common>
+
+shared uint liveSlots[64];
+
+void main() {
+    uint h = ccParticleInvocationIndex();
+    bool singleGroup = limits.z == 1u;
+    if (singleGroup) {
+        uint lane = gl_LocalInvocationID.x;
+        liveSlots[lane] = 0u;
+        barrier();
+        if (lane < counters[PARTICLE_SIM_CTRL_LIVE_COUNT]) {
+            uint handle = counters[counters[PARTICLE_SIM_CTRL_ALIVE_OFFSET] + lane];
+            liveSlots[handle] = 1u;
+        }
+        barrier();
+        if (h < limits.x) {
+            control[mapBase() + h] = liveSlots[lane] != 0u ? h : PARTICLE_INVALID_INDEX;
+        }
+    }
+
+    if (h >= limits.x) return;
+
+    uint m = metaBase(h);
+    uint index = control[mapBase() + h];
+    control[m + PARTICLE_TRAIL_META_INDEX_COUNT] = 0u;
+    if (singleGroup) {
+        // The following scan consumes this temporary overflow flag before writing the index prefix.
+        control[m + PARTICLE_TRAIL_META_INDEX_PREFIX] = 0u;
+    }
+    if (index == PARTICLE_INVALID_INDEX) {
+        // CPU removeParticle immediately releases history when the particle dies.
+        control[m + PARTICLE_TRAIL_META_PHASE] = 0u;
+        control[m + PARTICLE_TRAIL_META_HEAD] = 0u;
+        control[m + PARTICLE_TRAIL_META_COUNT] = 0u;
+        return;
+    }
+
+    ParticleState p = particles[index];
+    if (control[m + PARTICLE_TRAIL_META_GENERATION] != p.identity.z) {
+        control[m + PARTICLE_TRAIL_META_GENERATION] = p.identity.z;
+        control[m + PARTICLE_TRAIL_META_PHASE] = 0u;
+        control[m + PARTICLE_TRAIL_META_HEAD] = 0u;
+        control[m + PARTICLE_TRAIL_META_COUNT] = 0u;
+    }
+
+    uint phase = control[m + PARTICLE_TRAIL_META_PHASE];
+    // CPU loopCount/lastLoop/trailDelay: three returns, then allocation also returns.
+    if (phase < 4u) {
+        control[m + PARTICLE_TRAIL_META_PHASE] = phase + 1u;
+        return;
+    }
+
+    uint head = control[m + PARTICLE_TRAIL_META_HEAD];
+    uint count = control[m + PARTICLE_TRAIL_META_COUNT];
+    vec3 position = trailPosition(p);
+    bool appendPoint = true;
+
+    if (count > 0u) {
+        vec3 lastPosition = points[pointAt(h, head, count - 1u)].positionAge.xyz;
+        float age = p.velocityLife.w != 0.0 ? 1.0 - p.positionLife.w / p.velocityLife.w : 0.0;
+        uint expired = 0u;
+
+        for (uint j = 0u; j < count; ++j) {
+            uint at = pointAt(h, head, j);
+            TrailPoint point = points[at];
+            uint key = p.identity.x ^ (point.colorDirection.w * 0x9e3779b9u) ^ uint(tick.w);
+            vec4 tint = ccColor(PARTICLE_TRAIL_MOD_COLOR_OVERTIME, age, 1.0, ccParticleRandomPair(key));
+            if (ccParam(PARTICLE_TRAIL_MOD_COLOR_FROM_PARTICLE) != 0.0) {
+                tint = ccByteColor(p.color * tint);
+            }
+
+            point.positionAge.w += tick.x;
+            point.tangentWidth.w = pointWidth(p, point.positionAge.w);
+            point.colorDirection.x = packColor(tint);
+            points[at] = point;
+            if (point.positionAge.w > tick.y) {
+                ++expired;
+            }
+        }
+
+        head = (head + expired) % limits.y;
+        count -= expired;
+
+        // CPU compares the last sampled position even when its point expired above.
+        vec3 delta = lastPosition - position;
+        appendPoint = dot(delta, delta) >= ccParam(PARTICLE_TRAIL_MOD_MIN_DISTANCE_SQUARED);
+    }
+
+    if (appendPoint) {
+        if (count == limits.y) {
+            // Explicit history budget: drop oldest and report overflow, never overrun buffers.
+            head = (head + 1u) % limits.y;
+            --count;
+            if (singleGroup) {
+                control[m + PARTICLE_TRAIL_META_INDEX_PREFIX] = 1u;
+            } else {
+                atomicAdd(control[PARTICLE_TRAIL_CTRL_OVERFLOW], 1u);
+            }
+        }
+
+        uint at = pointAt(h, head, count);
+        TrailPoint point;
+        point.positionAge = vec4(position, 0.0);
+        point.tangentWidth = vec4(0.0, 0.0, 0.0, pointWidth(p, 0.0));
+        vec4 tint = ccParam(PARTICLE_TRAIL_MOD_COLOR_FROM_PARTICLE) != 0.0
+            ? p.color
+            : ccColor(PARTICLE_TRAIL_MOD_COLOR_OVERTIME, 0.0, 1.0, ccParticleRandomPair(p.identity.x ^ uint(tick.w)));
+        point.colorDirection = uvec4(packColor(tint), 0u, 0u, at);
+        points[at] = point;
+        ++count;
+
+        if (count == 2u) {
+            uint previous = pointAt(h, head, count - 2u);
+            points[previous].tangentWidth.xyz = position - points[previous].positionAge.xyz;
+        } else if (count > 2u) {
+            uint previous = pointAt(h, head, count - 2u);
+            uint third = pointAt(h, head, count - 3u);
+            vec3 back = points[third].positionAge.xyz - points[previous].positionAge.xyz;
+            vec3 forward = position - points[previous].positionAge.xyz;
+            vec3 tangent = forward - back;
+            if (nearZero(tangent)) {
+                tangent = back;
+            }
+            tangent = safeNormalize(tangent);
+            points[previous].tangentWidth.xyz = tangent;
+            points[previous].colorDirection.y = reverseDirection(tangent, points[third]);
+        }
+    }
+
+    control[m + PARTICLE_TRAIL_META_HEAD] = head;
+    control[m + PARTICLE_TRAIL_META_COUNT] = count;
+    if (count == 0u) return;
+
+    uint last = pointAt(h, head, count - 1u);
+    vec3 tipTangent = position - points[last].positionAge.xyz;
+    if (count <= 2u) {
+        points[last].tangentWidth.xyz = tipTangent;
+    } else {
+        uint previous = pointAt(h, head, count - 2u);
+        vec3 back = safeNormalize(points[previous].positionAge.xyz - points[last].positionAge.xyz);
+        points[last].tangentWidth.xyz = safeNormalize(safeNormalize(tipTangent) - back);
+        points[last].colorDirection.y = reverseDirection(points[last].tangentWidth.xyz, points[previous]);
+        tipTangent = safeNormalize(tipTangent);
+    }
+
+    uint edges = nearZero(tipTangent) ? count - 1u : count;
+    control[m + PARTICLE_TRAIL_META_INDEX_COUNT] = edges * 6u;
+}
+}%
+
+CCProgram trail-scan-counts %{
+precision highp float;
+#include <trail-common>
+
+shared uint sums[64];
+shared uint overflowCount;
+
+void main() {
+    uint h = ccParticleInvocationIndex();
+    uint lane = gl_LocalInvocationID.x;
+    uint value = 0u;
+
+    if (h < limits.x) {
+        value = control[metaBase(h) + PARTICLE_TRAIL_META_INDEX_COUNT];
+    }
+    sums[lane] = value;
+    if (lane == 0u) {
+        overflowCount = 0u;
+    }
+    barrier();
+
+    if (limits.z == 1u && h < limits.x && control[metaBase(h) + PARTICLE_TRAIL_META_INDEX_PREFIX] != 0u) {
+        atomicAdd(overflowCount, 1u);
+    }
+
+    for (uint distance = 1u; distance < 64u; distance *= 2u) {
+        uint addend = 0u;
+        if (lane >= distance) {
+            addend = sums[lane - distance];
+        }
+        barrier();
+        sums[lane] += addend;
+        barrier();
+    }
+
+    if (h < limits.x) {
+        control[metaBase(h) + PARTICLE_TRAIL_META_INDEX_PREFIX] = sums[lane] - value;
+    }
+    if (lane == 63u && ccParticleGroupIndex() < limits.z) {
+        if (limits.z == 1u) {
+            control[PARTICLE_TRAIL_CTRL_OVERFLOW] = overflowCount;
+            control[PARTICLE_TRAIL_CTRL_HEADER_WORDS] = 0u;
+            control[PARTICLE_TRAIL_CTRL_INDEX_COUNT] = sums[lane];
+            control[PARTICLE_TRAIL_CTRL_INSTANCE_COUNT] = 1u;
+        } else {
+            control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + ccParticleGroupIndex()] = sums[lane];
+        }
+    }
+}
+}%
+
+CCProgram trail-scan-sums %{
+precision highp float;
+#include <trail-common>
+
+shared uint blockTotals[64];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint count = limits.z;
+    uint chunk = (count + 63u) / 64u;
+    uint begin = lane * chunk;
+    uint end = min(begin + chunk, count);
+    uint sum = 0u;
+
+    for (uint block = begin; block < end; ++block) {
+        uint value = control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + block];
+        control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + block] = sum;
+        sum += value;
+    }
+
+    blockTotals[lane] = sum;
+    barrier();
+
+    for (uint offset = 1u; offset < 64u; offset *= 2u) {
+        uint addend = 0u;
+        if (lane >= offset) {
+            addend = blockTotals[lane - offset];
+        }
+        barrier();
+        blockTotals[lane] += addend;
+        barrier();
+    }
+
+    uint carry = lane == 0u ? 0u : blockTotals[lane - 1u];
+    for (uint block = begin; block < end; ++block) {
+        control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + block] += carry;
+    }
+
+    if (lane == 63u) {
+        control[PARTICLE_TRAIL_CTRL_INDEX_COUNT] = blockTotals[63];
+        control[PARTICLE_TRAIL_CTRL_INSTANCE_COUNT] = 1u;
+        control[PARTICLE_TRAIL_CTRL_FIRST_INDEX] = 0u;
+        control[PARTICLE_TRAIL_CTRL_BASE_VERTEX] = 0u;
+        control[PARTICLE_TRAIL_CTRL_FIRST_INSTANCE] = 0u;
+    }
+}
+}%
+
+CCProgram trail-emit-geometry %{
+precision highp float;
+#define CC_TRAIL_USE_CURVES 1
+#include <trail-common>
+
+void main() {
+    uint h = ccParticleInvocationIndex();
+    if (h >= limits.x) return;
+
+    uint index = control[mapBase() + h];
+    control[mapBase() + h] = PARTICLE_INVALID_INDEX;
+
+    uint m = metaBase(h);
+    uint edges = control[m + PARTICLE_TRAIL_META_INDEX_COUNT] / 6u;
+    if (edges == 0u) return;
+
+    uint head = control[m + PARTICLE_TRAIL_META_HEAD];
+    uint count = control[m + PARTICLE_TRAIL_META_COUNT];
+    ParticleState p = particles[index];
+    uint vertex = h * (limits.y + 1u) * 2u;
+    uint pairCount = edges == count ? count + 1u : count;
+
+    for (uint j = 0u; j < pairCount; ++j) {
+        float u;
+        uint randKey;
+        vec4 baseColor;
+
+        if (j < count) {
+            TrailPoint point = points[pointAt(h, head, j)];
+            u = 1.0 - float(j) / float(count);
+            randKey = p.identity.x ^ j ^ uint(tick.w);
+            baseColor = unpackColor(point.colorDirection.x);
+        } else {
+            u = 0.0;
+            randKey = p.identity.x ^ uint(tick.w);
+            baseColor = p.color;
+        }
+
+        vec4 tint = ccColor(PARTICLE_TRAIL_MOD_COLOR_OVER_TRAIL, u, 1.0, ccParticleRandomPair(randKey));
+        uint packed = packColor(baseColor * tint);
+        if (j < count) {
+            points[pointAt(h, head, j)].colorDirection.z = packed;
+        } else {
+            control[m + PARTICLE_TRAIL_META_TIP_WIDTH] = floatBitsToUint(pointWidth(p, 0.0));
+            control[m + PARTICLE_TRAIL_META_TIP_COLOR] = packed;
+        }
+    }
+
+    uint base = control[m + PARTICLE_TRAIL_META_INDEX_PREFIX] + control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + ccParticleGroupIndex()];
+    for (uint j = 0u; j < edges; ++j) {
+        uint v = vertex + j * 2u;
+        uint at = base + j * 6u;
+        indices[at] = v;
+        indices[at + 1u] = v + 1u;
+        indices[at + 2u] = v + 2u;
+        indices[at + 3u] = v + 2u;
+        indices[at + 4u] = v + 1u;
+        indices[at + 5u] = v + 3u;
+    }
+}
+}%
+
+CCProgram render-prepare %{
+precision highp float;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#include <compute-common>
+#include <particle-compute/layout>
+
+#pragma rate RenderParams pass
+layout(std140) uniform RenderParams {
+    uvec4 renderInfo;
+};
+
+#pragma rate SimulationState pass
+layout(std430) readonly buffer SimulationState {
+    ParticleState particles[];
+};
+
+#pragma rate SimulationCounters pass
+layout(std430) readonly buffer SimulationCounters {
+    uint counters[];
+};
+
+#pragma rate InstanceVertices pass
+layout(std430) buffer InstanceVertices {
+    uint vertices[];
+};
+
+#pragma rate IndirectArguments pass
+layout(std430) buffer IndirectArguments {
+    uint arguments[];
+};
+
+void main() {
+    uint i = ccParticleInvocationIndex();
+    uint count = min(counters[PARTICLE_SIM_CTRL_LIVE_COUNT], renderInfo.x);
+
+    if (i == 0u) {
+        arguments[PARTICLE_DRAW_INDEX_COUNT] = renderInfo.y;
+        arguments[PARTICLE_DRAW_INSTANCE_COUNT] = count;
+        arguments[PARTICLE_DRAW_FIRST_INDEX] = 0u;
+        arguments[PARTICLE_DRAW_BASE_VERTEX] = 0u;
+        arguments[PARTICLE_DRAW_FIRST_INSTANCE] = 0u;
+    }
+
+    if (i >= count) return;
+
+    uint handle = counters[counters[PARTICLE_SIM_CTRL_ALIVE_OFFSET] + i];
+    ParticleState p = particles[handle];
+    uint base = i * renderInfo.z;
+
+    vertices[base + PARTICLE_RENDER_VERTEX_POSITION_X] = floatBitsToUint(p.positionLife.x);
+    vertices[base + PARTICLE_RENDER_VERTEX_POSITION_Y] = floatBitsToUint(p.positionLife.y);
+    vertices[base + PARTICLE_RENDER_VERTEX_POSITION_Z] = floatBitsToUint(p.positionLife.z);
+    vertices[base + PARTICLE_RENDER_VERTEX_FRAME] = floatBitsToUint(renderInfo.w != 0u ? p.renderVelocity.w : 0.0);
+    vertices[base + PARTICLE_RENDER_VERTEX_SIZE_X] = floatBitsToUint(p.size.x);
+    vertices[base + PARTICLE_RENDER_VERTEX_SIZE_Y] = floatBitsToUint(p.size.y);
+    vertices[base + PARTICLE_RENDER_VERTEX_SIZE_Z] = floatBitsToUint(p.size.z);
+    vertices[base + PARTICLE_RENDER_VERTEX_ROTATION_X] = floatBitsToUint(p.rotation.x);
+    vertices[base + PARTICLE_RENDER_VERTEX_ROTATION_Y] = floatBitsToUint(p.rotation.y);
+    vertices[base + PARTICLE_RENDER_VERTEX_ROTATION_Z] = floatBitsToUint(p.rotation.z);
+
+    // State colors are quantized normalized bytes. roundEven avoids losing a
+    // byte to f32 division/multiplication error, and matches Uint8ClampedArray.
+    uvec4 c = uvec4(roundEven(clamp(p.color, 0.0, 1.0) * 255.0));
+    vertices[base + PARTICLE_RENDER_VERTEX_COLOR] = c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
+
+    if (renderInfo.z == PARTICLE_RENDER_VERTEX_STRETCHED_WORDS) {
+        vertices[base + PARTICLE_RENDER_VERTEX_VELOCITY_X] = floatBitsToUint(p.renderVelocity.x);
+        vertices[base + PARTICLE_RENDER_VERTEX_VELOCITY_Y] = floatBitsToUint(p.renderVelocity.y);
+        vertices[base + PARTICLE_RENDER_VERTEX_VELOCITY_Z] = floatBitsToUint(p.renderVelocity.z);
+    }
+}
+}%

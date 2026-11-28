@@ -3,14 +3,55 @@
 import { Mesh } from '../../3d/assets/mesh';
 import { Material, RenderingSubMesh } from '../../asset/assets';
 import {
-    Attribute, AttributeName, Buffer, BufferInfo, BufferUsageBit, Format, FormatInfos,
-    MemoryUsageBit, PrimitiveMode,
+    Attribute, AttributeName, Buffer, BufferInfo, BufferUsageBit, DescriptorSet, DescriptorSetInfo,
+    Device, DispatchInfo, Format, FormatInfos, MemoryUsageBit, PipelineState, PrimitiveMode,
 } from '../../gfx';
 import ParticleBatchModel from './particle-batch-model';
-import { ParticleComputeRenderData } from '../compute/particle-compute-render-data';
 import {
-    flushParticleComputeCommands, validateParticleComputeBuffer, validateParticleComputeCapacity,
+    discardParticleRenderPrepare, flushParticleComputeCommands, getParticleComputeBindingLayout,
+    getParticleComputeProgram, PARTICLE_COMPUTE_WORKGROUP_SIZE, prepareParticleComputeWrite,
+    runParticleComputePass, setParticleComputeDispatch, validateParticleComputeBuffer, validateParticleComputeCapacity,
 } from '../compute/particle-compute-effect';
+import type { ParticleComputeBindingLayout } from '../compute/particle-compute-effect';
+
+export const ComputeRenderVertexOffset = {
+    POSITION_X: 0,
+    POSITION_Y: 1,
+    POSITION_Z: 2,
+    FRAME: 3,
+    SIZE_X: 4,
+    SIZE_Y: 5,
+    SIZE_Z: 6,
+    ROTATION_X: 7,
+    ROTATION_Y: 8,
+    ROTATION_Z: 9,
+    COLOR: 10,
+    WORDS: 11,
+    VELOCITY_X: 11,
+    VELOCITY_Y: 12,
+    VELOCITY_Z: 13,
+    STRETCHED_WORDS: 14,
+} as const;
+
+const PARTICLE_COMPUTE_RENDER_STRIDE = ComputeRenderVertexOffset.WORDS * Uint32Array.BYTES_PER_ELEMENT;
+const PARTICLE_COMPUTE_STRETCHED_RENDER_STRIDE = ComputeRenderVertexOffset.STRETCHED_WORDS * Uint32Array.BYTES_PER_ELEMENT;
+const RENDER_RESOURCES = ['RenderParams', 'SimulationState', 'SimulationCounters', 'InstanceVertices', 'IndirectArguments'] as const;
+
+interface RenderPrepareShared extends ParticleComputeBindingLayout<typeof RENDER_RESOURCES[number]> {
+    readonly pipeline: PipelineState;
+}
+
+const sharedRenderPipelines = new WeakMap<Device, RenderPrepareShared>();
+
+function getSharedRenderPipeline (device: Device): RenderPrepareShared {
+    const existing = sharedRenderPipelines.get(device);
+    if (existing) return existing;
+
+    const program = getParticleComputeProgram(device, 'render', 'prepare');
+    const shared = { ...getParticleComputeBindingLayout(program, RENDER_RESOURCES), pipeline: program.pipeline };
+    sharedRenderPipelines.set(device, shared);
+    return shared;
+}
 
 /**
  * @engineInternal
@@ -24,13 +65,22 @@ export default class ParticleComputeModel extends ParticleBatchModel {
     private _computeAttributes: Attribute[] | null = null;
     private _computeMaterial: Material | null = null;
     private _computeSubMesh: RenderingSubMesh | null = null;
-    private _renderData: ParticleComputeRenderData | null = null;
+    private _dynamicVertices: Buffer | null = null;
+    private _indexedArguments: Buffer | null = null;
+    private _computeIndexCount = 6;
+    private _prepareParams: Buffer | null = null;
+    private _prepareSet: DescriptorSet | null = null;
+    private _boundState: Buffer | null = null;
+    private _boundCounters: Buffer | null = null;
+    private readonly _prepareParamData = new Uint32Array(4);
+    private readonly _directDispatch = new DispatchInfo(1, 1, 1);
+    private _indirectDispatch: DispatchInfo | null = null;
     private _simulationState: Buffer | null = null;
     private _simulationCounters: Buffer | null = null;
+    private _simulationLiveDispatch: Buffer | null = null;
     private _simulationRevision = 0;
     private _simulationActiveBound: number | undefined = undefined;
     private _renderDirty = true;
-    private _indexedArguments: Buffer | null = null;
     private _textureAnimation = false;
 
     public setCapacity (capacity: number): void {
@@ -38,6 +88,7 @@ export default class ParticleComputeModel extends ParticleBatchModel {
             validateParticleComputeCapacity(capacity);
         }
         if (capacity === this._computeCapacity) return;
+
         const previous = this._computeCapacity;
         this._computeCapacity = capacity;
         try {
@@ -90,15 +141,25 @@ export default class ParticleComputeModel extends ParticleBatchModel {
         previous?.destroy();
     }
 
-    public setSimulationBuffers (state: Buffer, counters: Buffer, revision?: number, activeBound?: number): void {
+    public setSimulationBuffers (
+        state: Buffer,
+        counters: Buffer,
+        revision?: number,
+        activeBound?: number,
+        liveDispatch?: Buffer,
+    ): void {
         const nextRevision = revision ?? this._simulationRevision;
-        if (this._simulationState !== state || this._simulationCounters !== counters || this._simulationRevision !== nextRevision) {
+        if (this._simulationState !== state
+            || this._simulationCounters !== counters
+            || this._simulationRevision !== nextRevision
+            || this._simulationLiveDispatch !== (liveDispatch ?? null)) {
             this._renderDirty = true;
         }
         this._simulationState = state;
         this._simulationCounters = counters;
         this._simulationRevision = nextRevision;
         this._simulationActiveBound = activeBound;
+        this._simulationLiveDispatch = liveDispatch ?? null;
     }
 
     public setTextureAnimationEnabled (enabled: boolean): void {
@@ -110,45 +171,139 @@ export default class ParticleComputeModel extends ParticleBatchModel {
 
     /** Count is deliberately ignored: the GPU writes the real indirect count. */
     public updateIA (_count: number): void {
-        if (!this._renderData || !this._simulationState || !this._simulationCounters || !this._renderDirty) return;
-        this._renderData.prepare(
+        if (!this._dynamicVertices || !this._indexedArguments
+            || !this._simulationState || !this._simulationCounters || !this._renderDirty) {
+            return;
+        }
+        this._prepareRenderData(
             this._simulationState,
             this._simulationCounters,
             this._textureAnimation,
             this._simulationActiveBound ?? this._computeCapacity,
+            this._simulationLiveDispatch,
         );
         this._renderDirty = false;
     }
 
+    protected _prepareRenderData (
+        state: Buffer,
+        counters: Buffer,
+        textureAnimation: boolean,
+        activeBound: number,
+        liveDispatch: Buffer | null,
+    ): void {
+        const vertexBuffer = this._dynamicVertices!;
+        const indirectBuffer = this._indexedArguments!;
+        if (vertexBuffer.stride !== PARTICLE_COMPUTE_RENDER_STRIDE
+            && vertexBuffer.stride !== PARTICLE_COMPUTE_STRETCHED_RENDER_STRIDE) {
+            throw new Error('Unsupported Compute particle instance stride');
+        }
+        const shared = getSharedRenderPipeline(this._device);
+        const { bindings } = shared;
+        if (this._boundState && (this._boundState !== state || this._boundCounters !== counters)) {
+            flushParticleComputeCommands(this._device, this._boundState);
+        } else {
+            prepareParticleComputeWrite(this._device, state, this);
+        }
+
+        const textureFlag = textureAnimation ? 1 : 0;
+        if (!this._prepareParams) {
+            this._prepareParams = this._device.createBuffer(new BufferInfo(
+                BufferUsageBit.UNIFORM | BufferUsageBit.TRANSFER_DST,
+                MemoryUsageBit.DEVICE,
+                16,
+                16,
+            ));
+            this._prepareParamData.set([Math.max(1, this._computeCapacity), this._computeIndexCount, vertexBuffer.stride / 4, textureFlag]);
+            this._prepareParams.update(this._prepareParamData);
+        } else if (this._prepareParamData[3] !== textureFlag) {
+            this._prepareParamData[3] = textureFlag;
+            this._prepareParams.update(this._prepareParamData);
+        }
+
+        if (!this._prepareSet) {
+            const set = this._device.createDescriptorSet(new DescriptorSetInfo(shared.setLayout));
+            set.bindBuffer(bindings.RenderParams, this._prepareParams);
+            set.bindBuffer(bindings.InstanceVertices, vertexBuffer);
+            set.bindBuffer(bindings.IndirectArguments, indirectBuffer);
+            set.bindBuffer(bindings.SimulationState, state);
+            set.bindBuffer(bindings.SimulationCounters, counters);
+            set.update();
+            this._prepareSet = set;
+            this._boundState = state;
+            this._boundCounters = counters;
+        } else if (this._boundState !== state || this._boundCounters !== counters) {
+            this._prepareSet.bindBuffer(bindings.SimulationState, state);
+            this._prepareSet.bindBuffer(bindings.SimulationCounters, counters);
+            this._prepareSet.update();
+            this._boundState = state;
+            this._boundCounters = counters;
+        }
+
+        let info: DispatchInfo;
+        if (liveDispatch) {
+            if (!this._indirectDispatch || this._indirectDispatch.indirectBuffer !== liveDispatch) {
+                this._indirectDispatch = new DispatchInfo(0, 0, 0, liveDispatch);
+            }
+            info = this._indirectDispatch;
+        } else {
+            const clamped = Math.min(Math.max(1, this._computeCapacity), Math.max(0, activeBound));
+            const activeGroups = Math.max(1, Math.ceil(clamped / PARTICLE_COMPUTE_WORKGROUP_SIZE));
+            setParticleComputeDispatch(this._device, this._directDispatch, activeGroups);
+            info = this._directDispatch;
+        }
+
+        runParticleComputePass(this._device, 'render', state, this, [{
+            pipeline: shared.pipeline,
+            set: this._prepareSet,
+            slot: shared.setIndex,
+            info,
+        }]);
+    }
+
     public clear (): void {
-        // The runtime clears its counters separately. Clear draw args immediately
-        // as well, even if there is no subsequent simulation tick this frame.
-        flushParticleComputeCommands(this._device);
+        discardParticleRenderPrepare(this._device, this);
         this._indexedArguments?.update(new Uint32Array(5));
         this._renderDirty = false;
     }
 
     public doDestroy (): void {
-        flushParticleComputeCommands(this._device);
-        this._renderData?.destroy();
-        this._renderData = null;
+        this._destroyPrepareResources();
         this._computeSubMesh?.destroy();
         this._computeSubMesh = null;
+        this._dynamicVertices = null;
         this._indexedArguments = null;
         this._computeAttributes = null;
         this._computeMaterial = null;
         this._computeMesh = null;
         this._simulationState = null;
         this._simulationCounters = null;
+        this._simulationLiveDispatch = null;
         super.doDestroy();
+    }
+
+    private _destroyPrepareResources (): void {
+        discardParticleRenderPrepare(this._device, this);
+        if (this._boundState) {
+            flushParticleComputeCommands(this._device, this._boundState);
+        }
+        this._prepareSet?.destroy();
+        this._prepareSet = null;
+        this._prepareParams?.destroy();
+        this._prepareParams = null;
+        this._boundState = null;
+        this._boundCounters = null;
+        this._indirectDispatch = null;
     }
 
     private _rebuildComputeGeometry (): void {
         const attributes = this._computeAttributes;
         const material = this._computeMaterial;
         if (!attributes || !material) return;
-        flushParticleComputeCommands(this._device);
-        const prevRenderData = this._renderData;
+
+        if (this._boundState) {
+            flushParticleComputeCommands(this._device, this._boundState);
+        }
         const prevSubMesh = this._computeSubMesh;
 
         let dynamicStride = 0;
@@ -163,6 +318,9 @@ export default class ParticleComputeModel extends ParticleBatchModel {
             } else {
                 throw new Error('Compute particles require the instanced CPU particle vertex layout');
             }
+        }
+        if (dynamicStride !== PARTICLE_COMPUTE_RENDER_STRIDE && dynamicStride !== PARTICLE_COMPUTE_STRETCHED_RENDER_STRIDE) {
+            throw new Error('Unsupported Compute particle instance stride');
         }
         const mesh = this._computeMesh;
         const primitive = mesh?.struct.primitives[0];
@@ -211,7 +369,6 @@ export default class ParticleComputeModel extends ParticleBatchModel {
         }
 
         const allocated: Buffer[] = [];
-        let nextRenderData: ParticleComputeRenderData | null = null;
         let nextSubMesh: RenderingSubMesh | null = null;
         const create = (usage: BufferUsageBit, size: number, stride: number): Buffer => {
             if (usage & BufferUsageBit.STORAGE) {
@@ -233,7 +390,6 @@ export default class ParticleComputeModel extends ParticleBatchModel {
             indexBuffer.update(indices);
             const argumentsBuffer = create(BufferUsageBit.STORAGE | BufferUsageBit.INDIRECT | BufferUsageBit.TRANSFER_SRC, 20, 20);
             argumentsBuffer.update(new Uint32Array(5));
-            nextRenderData = new ParticleComputeRenderData(this._device, this._computeCapacity, dynamicBuffer, argumentsBuffer, indexCount);
             nextSubMesh = new RenderingSubMesh(
                 [dynamicBuffer, staticBuffer],
                 attributes,
@@ -243,15 +399,15 @@ export default class ParticleComputeModel extends ParticleBatchModel {
             );
             nextSubMesh.iaInfo.gpuIndirect = { offset: 0, count: 1, stride: 20 };
             this.initSubModel(0, nextSubMesh, material);
-            this._renderData = nextRenderData;
-            this._computeSubMesh = nextSubMesh;
+            this._destroyPrepareResources();
+            this._dynamicVertices = dynamicBuffer;
             this._indexedArguments = argumentsBuffer;
+            this._computeIndexCount = indexCount;
+            this._computeSubMesh = nextSubMesh;
             this._renderDirty = true;
 
-            prevRenderData?.destroy();
             prevSubMesh?.destroy();
         } catch (error) {
-            nextRenderData?.destroy();
             if (nextSubMesh) {
                 nextSubMesh.destroy();
             } else {

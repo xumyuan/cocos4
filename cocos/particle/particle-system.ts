@@ -1531,11 +1531,12 @@ export class ParticleSystem extends ModelRenderer {
 
     // initialize particle system as though it had already completed a full cycle.
     private _prewarmSystem (): void {
-        if (!this.processor) return;
+        if (!this.processor || this.duration <= 0) return;
+
         this.startDelay.mode = Mode.Constant; // clear startDelay.
         this.startDelay.constant = 0;
-        const dt = 1.0; // should use varying value?
-        const cnt = this.duration / dt;
+        const cnt = Math.max(1, Math.ceil(this.duration / 0.05));
+        const dt = this.duration / cnt;
 
         for (let i = 0; i < cnt; ++i) {
             this._time += dt;

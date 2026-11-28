@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
-// Word offsets and enum values shared by CPU packers and particle compute effects.
+// Word offsets, enum values, and state struct shared by CPU packers and particle shaders.
 
 const uint PARTICLE_MODULE_FLAGS = 0u;
 const uint PARTICLE_MODULE_RENDER_MODE = 1u;
@@ -139,6 +139,8 @@ const uint PARTICLE_TRAIL_META_HEAD = 2u;
 const uint PARTICLE_TRAIL_META_COUNT = 3u;
 const uint PARTICLE_TRAIL_META_INDEX_COUNT = 4u;
 const uint PARTICLE_TRAIL_META_INDEX_PREFIX = 5u;
+const uint PARTICLE_TRAIL_META_TIP_WIDTH = 6u;
+const uint PARTICLE_TRAIL_META_TIP_COLOR = 7u;
 const uint PARTICLE_TRAIL_META_WORDS = 8u;
 
 const uint PARTICLE_SCALAR_LOW = 0u;
@@ -195,19 +197,6 @@ const uint PARTICLE_TRAIL_CTRL_BASE_VERTEX = PARTICLE_DRAW_BASE_VERTEX;
 const uint PARTICLE_TRAIL_CTRL_FIRST_INSTANCE = PARTICLE_DRAW_FIRST_INSTANCE;
 const uint PARTICLE_TRAIL_CTRL_OVERFLOW = 5u;
 const uint PARTICLE_TRAIL_CTRL_HEADER_WORDS = 8u;
-
-const uint PARTICLE_TRAIL_VERTEX_POSITION_X = 0u;
-const uint PARTICLE_TRAIL_VERTEX_POSITION_Y = 1u;
-const uint PARTICLE_TRAIL_VERTEX_POSITION_Z = 2u;
-const uint PARTICLE_TRAIL_VERTEX_DIRECTION = 3u;
-const uint PARTICLE_TRAIL_VERTEX_WIDTH = 4u;
-const uint PARTICLE_TRAIL_VERTEX_U = 5u;
-const uint PARTICLE_TRAIL_VERTEX_V = 6u;
-const uint PARTICLE_TRAIL_VERTEX_TANGENT_X = 7u;
-const uint PARTICLE_TRAIL_VERTEX_TANGENT_Y = 8u;
-const uint PARTICLE_TRAIL_VERTEX_TANGENT_Z = 9u;
-const uint PARTICLE_TRAIL_VERTEX_COLOR = 10u;
-const uint PARTICLE_TRAIL_VERTEX_WORDS = 11u;
 
 const uint PARTICLE_RENDER_VERTEX_POSITION_X = 0u;
 const uint PARTICLE_RENDER_VERTEX_POSITION_Y = 1u;
@@ -276,3 +265,17 @@ const uint PARTICLE_EASING_QUAD_IN = 2u;
 const uint PARTICLE_EASING_SMOOTH = 42u;
 
 const uint PARTICLE_INVALID_INDEX = 0xffffffffu;
+
+struct ParticleState {
+    vec4 positionLife;   // position.xyz, remainingLifetime
+    vec4 velocityLife;   // persistent velocity.xyz, startLifetime
+    vec4 renderVelocity; // ultimateVelocity.xyz, frameIndex
+    vec4 startSize;      // startSize.xyz, startRow
+    vec4 size;
+    vec4 startColor;
+    vec4 color;
+    vec4 startRotation;  // quaternion after render-mode filtering
+    vec4 deltaRotation;  // accumulated quaternion (CPU localMat equivalent)
+    vec4 rotation;       // CPU rendering encoding: Euler or quat.xyz (+10 for negative w)
+    uvec4 identity;      // seed, stable handle, generation, flags (bit 0: rotation initialized)
+};

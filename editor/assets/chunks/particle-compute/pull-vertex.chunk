@@ -1,0 +1,62 @@
+// Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
+#include <particle-compute/layout>
+
+struct TrailDrawPoint {
+    vec4 positionAge;
+    vec4 tangentWidth;
+    uvec4 colorDirection;
+};
+
+uniform TrailDrawParams {
+    uvec4 trailLimits;
+    vec4 trailTick;
+    mat4 trailWorld;
+};
+
+layout(std430) readonly buffer TrailDrawState {
+    ParticleState trailParticles[];
+};
+
+layout(std430) readonly buffer TrailDrawControl {
+    uint trailControl[];
+};
+
+layout(std430) readonly buffer TrailDrawHistory {
+    TrailDrawPoint trailPoints[];
+};
+
+void readTrailVertex(uint vertex, out vec3 position, out vec3 tangent, out vec4 texCoord, out vec4 tint) {
+    uint pair = vertex / 2u;
+    uint handle = pair / (trailLimits.y + 1u);
+    uint j = pair % (trailLimits.y + 1u);
+    uint recordOffset = PARTICLE_TRAIL_CTRL_HEADER_WORDS + trailLimits.z + trailLimits.x + handle * PARTICLE_TRAIL_META_WORDS;
+    uint head = trailControl[recordOffset + PARTICLE_TRAIL_META_HEAD];
+    uint count = trailControl[recordOffset + PARTICLE_TRAIL_META_COUNT];
+    uint sampleIndex = handle * trailLimits.y + (head + min(j, count - 1u)) % trailLimits.y;
+    TrailDrawPoint point = trailPoints[sampleIndex];
+    uint direction = point.colorDirection.y;
+    uint packedTint = point.colorDirection.z;
+    float width = point.tangentWidth.w;
+    position = point.positionAge.xyz;
+    tangent = point.tangentWidth.xyz;
+
+    if (j == count) {
+        position = trailParticles[handle].positionLife.xyz;
+        if (trailLimits.w != 0u) {
+            position = (trailWorld * vec4(position, 1.0)).xyz;
+        }
+        tangent = position - point.positionAge.xyz;
+        if (count > 2u && length(tangent) > 0.0) {
+            tangent = normalize(tangent);
+        }
+        if (dot(tangent, point.tangentWidth.xyz) < -0.1736481776669303) {
+            direction = 1u - direction;
+        }
+        packedTint = trailControl[recordOffset + PARTICLE_TRAIL_META_TIP_COLOR];
+        width = uintBitsToFloat(trailControl[recordOffset + PARTICLE_TRAIL_META_TIP_WIDTH]);
+    }
+
+    uint side = vertex % 2u;
+    texCoord = vec4(float(side == 0u ? direction : 1u - direction), width, 1.0 - float(j) / float(count), float(side));
+    tint = unpackUnorm4x8(packedTint);
+}

@@ -4,11 +4,13 @@ import {
     API, Buffer, BufferInfo, BufferUsageBit, BufferViewInfo, DescriptorSet,
     DescriptorSetInfo, Device, DispatchInfo, MemoryUsageBit, PipelineState,
 } from '../../gfx';
+import type { ComputeCommand } from '../../rendering/custom/executor';
 import { ComputeBirthBatchOffset, PARTICLE_COMPUTE_BIRTH_FLOATS, ParticleComputeBirthBatch } from './particle-compute-birth';
 import {
     createParticleComputeDispatch, flushParticleComputeCommands, getParticleComputeBindingLayout,
     getParticleComputeProgram, PARTICLE_COMPUTE_STATE_STRIDE, PARTICLE_COMPUTE_WORKGROUP_SIZE,
-    runParticleComputePass, setParticleComputeDispatch, validateParticleComputeBuffer, validateParticleComputeCapacity,
+    prepareParticleComputeWrite, readParticleComputeCount, runParticleComputePass,
+    setParticleComputeDispatch, validateParticleComputeBuffer, validateParticleComputeCapacity,
 } from './particle-compute-effect';
 import type { Disposable, ParticleComputeBindingLayout } from './particle-compute-effect';
 import { ComputeModuleOffset, ComputeShaderFeature } from './particle-compute-modules';
@@ -35,19 +37,22 @@ const BIRTH_BATCH_WORDS = ComputeBirthBatchOffset.HEADER_WORDS + PARTICLE_COMPUT
 const DEFAULT_GRAVITY: readonly [number, number, number] = [0, -9.8, 0];
 
 const enum FrameParamWord {
-    CAPACITY, REQUESTED, BATCH_COUNT, ACTIVE_GROUPS,
+    CAPACITY, REQUESTED, BATCH_COUNT, SCAN_LEVELS,
     GRAVITY_X, GRAVITY_Y, GRAVITY_Z, DT,
     SYSTEM_TIME, INITIAL_TIME, PRESERVE_ARC,
-    TICK = 12, EPOCH, SEED,
-    PREFIX = 16, SUMS,
-    SCAN_COUNT = 24, SCAN_OFFSET, SCAN_PARENT, SCAN_GROUPS,
-    LENGTH,
+    TICK = 12, EPOCH, SEED, MAX_GROUPS_X,
+    PREFIX = 16, SUMS, FREE, ALIVE_A,
+    GENERATIONS = 20, ALIVE_B, ARCS, ROWS,
+    SCAN_LEVEL = 24, SCAN_OFFSET, SCAN_PARENT,
+    LENGTH = 28,
 }
 
 const FRAME_PARAM_SIZE = FrameParamWord.LENGTH * Uint32Array.BYTES_PER_ELEMENT; // 28 * 4 = 112
-const SIMULATION_RESOURCES = ['FrameParams', 'StateBuffer', 'Control', 'BirthWords', 'ModuleWords'] as const;
+const SIMULATION_RESOURCES = [
+    'FrameParams', 'StateBuffer', 'Control', 'BirthWords', 'ModuleWords', 'WorkDispatch', 'LiveDispatch',
+] as const;
 type SimulationShared = ParticleComputeBindingLayout<typeof SIMULATION_RESOURCES[number]>;
-const FIXED_KERNELS = ['initialize', 'prepare', 'scan-sums', 'scan-add', 'scatter', 'finalize'] as const;
+const FIXED_KERNELS = ['initialize', 'prepare', 'scan-sums', 'scan-add', 'scatter'] as const;
 const SINGLE_DISPATCH = new DispatchInfo(1, 1, 1);
 const sharedSimulationResources = new WeakMap<Device, SimulationShared>();
 let nextSimulationInstanceID = 1;
@@ -55,6 +60,7 @@ let nextSimulationInstanceID = 1;
 function getSharedSimulationResources (device: Device): SimulationShared {
     const existing = sharedSimulationResources.get(device);
     if (existing) return existing;
+
     const program = getParticleComputeProgram(device, 'simulation', 'initialize');
     const shared = getParticleComputeBindingLayout(program, SIMULATION_RESOURCES);
     sharedSimulationResources.set(device, shared);
@@ -63,7 +69,8 @@ function getSharedSimulationResources (device: Device): SimulationShared {
 
 interface ScanLevel {
     readonly set: DescriptorSet;
-    readonly dispatch: DispatchInfo;
+    readonly sumsDispatch: DispatchInfo;
+    readonly addDispatch: DispatchInfo | null;
 }
 
 /**
@@ -79,19 +86,22 @@ export class ParticleComputeSimulation {
     private readonly _updatePipelines = new Map<number, PipelineState>();
     private readonly _scanLevels: ScanLevel[] = [];
     private readonly _spawnDispatch = new DispatchInfo(1, 1, 1);
-    private readonly _activeDispatch = new DispatchInfo(1, 1, 1);
+    private _workDispatch!: DispatchInfo;
     private readonly _shared: SimulationShared;
     private readonly _fullDispatch: DispatchInfo;
     private _parameters!: Buffer;
     private _control!: Buffer;
     private _births!: Buffer;
     private _modules!: Buffer;
+    private _workArgs!: Buffer;
+    private _liveArgs!: Buffer;
     private _lastModuleRef: Float32Array | null = null;
     private _lastModuleVersion?: number;
     private _tick = 0;
     private _epoch = 0;
     private _activeBound = 0;
     private _totalRequested = 0;
+    private _knownEmpty = true;
     private _destroyed = false;
     private readonly _paramStride: number;
     private readonly _paramWords: Uint32Array;
@@ -100,6 +110,7 @@ export class ParticleComputeSimulation {
     private _birthFloats = new Float32Array(this._birthWords.buffer);
     private readonly _groups: number;
     private readonly _seed: number;
+    private readonly _enableStateReadback: boolean;
 
     public constructor (
         private readonly _device: Device,
@@ -108,7 +119,7 @@ export class ParticleComputeSimulation {
         seed: number | undefined = undefined,
         enableStateReadback = false,
     ) {
-        // Validate backend/capacity and derive per-instance seed and full dispatch size.
+        this._enableStateReadback = enableStateReadback;
         if (_device.gfxAPI !== API.WEBGPU) {
             throw new Error('Compute particles require WebGPU');
         }
@@ -131,16 +142,20 @@ export class ParticleComputeSimulation {
             return own(_device.createBuffer(new BufferInfo(bufferUsage, MemoryUsageBit.DEVICE, bytes, stride)));
         };
 
-        // Lay out contiguous uint32 regions inside the Control buffer and size scan levels.
+        // Single-group pools (<= 64) compact in shared memory inside simulation-update without prefix/scan scratch.
         const prefix = ComputeSimControlOffset.HEADER_WORDS;
-        const sums = prefix + capacity;
+        const sums = this._groups > 1 ? prefix + capacity : prefix;
         let free = sums;
         let scanLevelCount = 0;
-        for (let count = this._groups; ; count = Math.ceil(count / PARTICLE_COMPUTE_WORKGROUP_SIZE)) {
-            ++scanLevelCount;
-            free += count;
-            if (count <= PARTICLE_COMPUTE_WORKGROUP_SIZE) {
-                break;
+        if (this._groups === 1) {
+            free += 1;
+        } else {
+            for (let count = this._groups; ; count = Math.ceil(count / PARTICLE_COMPUTE_WORKGROUP_SIZE)) {
+                ++scanLevelCount;
+                free += count;
+                if (count <= PARTICLE_COMPUTE_WORKGROUP_SIZE) {
+                    break;
+                }
             }
         }
         const generations = free + capacity;
@@ -149,28 +164,51 @@ export class ParticleComputeSimulation {
         const arcs = aliveB + capacity;
         const rows = arcs + MAX_BATCHES;
 
-        // Allocate aligned UBO slices (frame + scan levels) and prefill static offsets.
         const alignment = _device.capabilities.uboOffsetAlignment;
         this._paramStride = Math.ceil(FRAME_PARAM_SIZE / alignment) * alignment;
         this._paramWords = new Uint32Array((scanLevelCount * this._paramStride + FRAME_PARAM_SIZE) / Uint32Array.BYTES_PER_ELEMENT);
         this._paramFloats = new Float32Array(this._paramWords.buffer);
         this._paramWords[FrameParamWord.CAPACITY] = capacity;
+        this._paramWords[FrameParamWord.SCAN_LEVELS] = scanLevelCount;
+        this._paramWords[FrameParamWord.SEED] = this._seed;
+        this._paramWords[FrameParamWord.MAX_GROUPS_X] = _device.capabilities?.maxComputeWorkGroupCount?.x || 65535;
         this._paramWords.set([prefix, sums, free, aliveA, generations, aliveB, arcs, rows], FrameParamWord.PREFIX);
 
-        // Create GPU buffers, descriptor sets, core pipelines, and initialize control state.
+        let scanOffset = sums;
+        let scanCount = this._groups;
+        for (let level = 0; level < scanLevelCount; ++level) {
+            const slice = (level + 1) * this._paramStride / Uint32Array.BYTES_PER_ELEMENT;
+            const nextOffset = scanOffset + scanCount;
+            const isTop = level === scanLevelCount - 1;
+            this._paramWords.set(this._paramWords.subarray(0, FrameParamWord.LENGTH), slice);
+            this._paramWords[slice + FrameParamWord.SCAN_LEVEL] = level;
+            this._paramWords[slice + FrameParamWord.SCAN_OFFSET] = scanOffset;
+            this._paramWords[slice + FrameParamWord.SCAN_PARENT] = isTop ? ComputeSimControlOffset.SURVIVOR_COUNT : nextOffset;
+            scanOffset = nextOffset;
+            scanCount = Math.ceil(scanCount / PARTICLE_COMPUTE_WORKGROUP_SIZE);
+        }
+
         try {
             this._shared = getSharedSimulationResources(_device);
             const stateUsage = enableStateReadback ? BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_SRC : BufferUsageBit.STORAGE;
+            const indirectUsage = BufferUsageBit.STORAGE | BufferUsageBit.INDIRECT | BufferUsageBit.TRANSFER_SRC;
             this._state = buffer(capacity * PARTICLE_COMPUTE_STATE_STRIDE, stateUsage, PARTICLE_COMPUTE_STATE_STRIDE);
             this._control = buffer((rows + capacity) * 4, BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_SRC);
             this._parameters = buffer(this._paramWords.byteLength, BufferUsageBit.UNIFORM);
             this._births = buffer(this._birthWords.byteLength);
             this._modules = buffer(4096);
+            this._workArgs = buffer((3 + scanLevelCount * 6) * 4, indirectUsage);
+            this._liveArgs = buffer(12, indirectUsage);
+            this._workDispatch = new DispatchInfo(0, 0, 0, this._workArgs, 0);
+            this._parameters.update(this._paramWords.buffer);
             this._frameSet = this._createFrameSet(0);
             for (let level = 0; level < scanLevelCount; ++level) {
                 this._scanLevels.push({
                     set: this._createFrameSet((level + 1) * this._paramStride),
-                    dispatch: new DispatchInfo(1, 1, 1),
+                    sumsDispatch: new DispatchInfo(0, 0, 0, this._workArgs, (3 + level * 6) * 4),
+                    addDispatch: level < scanLevelCount - 1
+                        ? new DispatchInfo(0, 0, 0, this._workArgs, (6 + level * 6) * 4)
+                        : null,
                 });
             }
             for (const kernel of FIXED_KERNELS) {
@@ -194,6 +232,11 @@ export class ParticleComputeSimulation {
         return this._control;
     }
 
+    public get liveDispatchBuffer (): Buffer {
+        this._assertAlive();
+        return this._liveArgs;
+    }
+
     /** The public name matches the tickId field returned by ParticleSystem.getParticleCountInfo. */
     public get tickId (): number {
         return this._tick;
@@ -212,13 +255,11 @@ export class ParticleComputeSimulation {
         gravity: readonly [number, number, number] = DEFAULT_GRAVITY,
         moduleVersion: number | undefined = undefined,
     ): void {
-        // validate inputs before touching any GPU resources, to avoid leaving the simulation in a bad state
         this._assertAlive();
         if (batches.length > MAX_BATCHES) {
             throw new RangeError('Too many emit batches in one particle update');
         }
 
-        // pack the batch data into a single buffer, and record the offsets in the header
         this._ensureBirthCapacity(batches.length);
         let requested = 0;
         let offset = batches.length * ComputeBirthBatchOffset.HEADER_WORDS;
@@ -234,87 +275,69 @@ export class ParticleComputeSimulation {
             offset += PARTICLE_COMPUTE_BIRTH_FLOATS;
         }
 
-        // estimate the scale of emitted particles
         const simBound = Math.min(this.capacity, this._activeBound + requested);
         if (simBound === 0) {
             this._tick++;
             return;
         }
 
-        const activeGroups = Math.ceil(simBound / PARTICLE_COMPUTE_WORKGROUP_SIZE);
         const features = moduleData[ComputeModuleOffset.SHADER_FEATURES] | 0;
         const spawnPipeline = requested ? this._getPipeline('spawn', features) : null;
         const updatePipeline = this._getPipeline('update', features);
-        let levelCount = 0;
-        runParticleComputePass(this._device, this, () => {
-            // The previous tick has now been recorded. Its dispatch objects are safe to reuse.
-            setParticleComputeDispatch(this._device, this._activeDispatch, activeGroups);
-            if (spawnPipeline) {
-                setParticleComputeDispatch(this._device, this._spawnDispatch, Math.ceil(requested / PARTICLE_COMPUTE_WORKGROUP_SIZE));
-            }
-            this._paramWords[FrameParamWord.REQUESTED] = requested;
-            this._paramWords[FrameParamWord.BATCH_COUNT] = batches.length;
-            this._paramWords[FrameParamWord.ACTIVE_GROUPS] = activeGroups;
-            this._paramFloats.set(gravity, FrameParamWord.GRAVITY_X);
-            this._paramFloats[FrameParamWord.DT] = dt;
-            this._paramFloats[FrameParamWord.SYSTEM_TIME] = systemTime;
-            this._paramWords[FrameParamWord.TICK] = this._tick;
-            this._paramWords[FrameParamWord.EPOCH] = this._epoch + 1;
-            this._paramWords[FrameParamWord.SEED] = this._seed;
 
-            let sums = this._paramWords[FrameParamWord.SUMS];
-            for (let count = activeGroups; ;) {
-                const groups = Math.ceil(count / PARTICLE_COMPUTE_WORKGROUP_SIZE);
-                setParticleComputeDispatch(this._device, this._scanLevels[levelCount].dispatch, groups);
-                ++levelCount;
-                const slice = levelCount * this._paramStride / Uint32Array.BYTES_PER_ELEMENT;
-                this._paramWords[slice + FrameParamWord.SCAN_COUNT] = count;
-                this._paramWords[slice + FrameParamWord.SCAN_OFFSET] = sums;
-                sums += count;
-                this._paramWords[slice + FrameParamWord.SCAN_PARENT] = groups === 1 ? ComputeSimControlOffset.SURVIVOR_COUNT : sums;
-                this._paramWords[slice + FrameParamWord.SCAN_GROUPS] = groups;
-                if (groups === 1) {
-                    break;
-                }
-                count = groups;
+        prepareParticleComputeWrite(this._device, this._state, this);
+        if (spawnPipeline) {
+            setParticleComputeDispatch(this._device, this._spawnDispatch, Math.ceil(requested / PARTICLE_COMPUTE_WORKGROUP_SIZE));
+        }
+        const maxGroupsX = this._device.capabilities?.maxComputeWorkGroupCount?.x || 65535;
+        this._paramWords[FrameParamWord.REQUESTED] = requested;
+        this._paramWords[FrameParamWord.BATCH_COUNT] = batches.length;
+        this._paramFloats.set(gravity, FrameParamWord.GRAVITY_X);
+        this._paramFloats[FrameParamWord.DT] = dt;
+        this._paramFloats[FrameParamWord.SYSTEM_TIME] = systemTime;
+        this._paramWords[FrameParamWord.TICK] = this._tick;
+        this._paramWords[FrameParamWord.EPOCH] = this._epoch + 1;
+        this._paramWords[FrameParamWord.SEED] = this._seed;
+        if (this._paramWords[FrameParamWord.MAX_GROUPS_X] !== maxGroupsX) {
+            this._paramWords[FrameParamWord.MAX_GROUPS_X] = maxGroupsX;
+            for (let level = 0; level < this._scanLevels.length; ++level) {
+                const slice = (level + 1) * this._paramStride / Uint32Array.BYTES_PER_ELEMENT;
+                this._paramWords[slice + FrameParamWord.MAX_GROUPS_X] = maxGroupsX;
             }
-            this._parameters.update(this._paramWords.buffer, levelCount * this._paramStride + FRAME_PARAM_SIZE);
-            if (batches.length) {
-                this._births.update(this._birthWords.buffer, offset * 4);
-            }
-            this._uploadModules(moduleData, moduleVersion);
-        }, (cmd) => {
-            const setIndex = this._shared.setIndex;
-            cmd.bindDescriptorSet(setIndex, this._frameSet);
-            cmd.bindPipelineState(this._corePipelines.prepare);
-            cmd.dispatch(SINGLE_DISPATCH);
-            if (spawnPipeline) {
-                cmd.bindPipelineState(spawnPipeline);
-                cmd.dispatch(this._spawnDispatch);
-            }
-            cmd.bindPipelineState(updatePipeline);
-            cmd.dispatch(this._activeDispatch);
+            this._parameters.update(this._paramWords.buffer);
+        } else {
+            this._parameters.update(this._paramWords.buffer, FRAME_PARAM_SIZE);
+        }
+        if (batches.length) {
+            this._births.update(this._birthWords.buffer, offset * 4);
+        }
+        this._uploadModules(moduleData, moduleVersion);
 
-            cmd.bindPipelineState(this._corePipelines['scan-sums']);
-            for (let level = 0; level < levelCount; ++level) {
+        const slot = this._shared.setIndex;
+        const set = this._frameSet;
+        const commands: ComputeCommand[] = [
+            { pipeline: this._corePipelines.prepare, set, slot, info: SINGLE_DISPATCH },
+        ];
+        if (spawnPipeline) {
+            commands.push({ pipeline: spawnPipeline, set, slot, info: this._spawnDispatch });
+        }
+        commands.push({ pipeline: updatePipeline, set, slot, info: this._workDispatch });
+        if (this._scanLevels.length > 0) {
+            for (let level = 0; level < this._scanLevels.length; ++level) {
                 const scan = this._scanLevels[level];
-                cmd.bindDescriptorSet(setIndex, scan.set);
-                cmd.dispatch(scan.dispatch);
+                commands.push({ pipeline: this._corePipelines['scan-sums'], set: scan.set, slot, info: scan.sumsDispatch });
             }
-            if (levelCount > 1) {
-                cmd.bindPipelineState(this._corePipelines['scan-add']);
-                for (let level = levelCount - 2; level >= 0; --level) {
-                    const scan = this._scanLevels[level];
-                    cmd.bindDescriptorSet(setIndex, scan.set);
-                    cmd.dispatch(scan.dispatch);
-                }
+            for (let level = this._scanLevels.length - 2; level >= 0; --level) {
+                const scan = this._scanLevels[level];
+                commands.push({ pipeline: this._corePipelines['scan-add'], set: scan.set, slot, info: scan.addDispatch! });
             }
-            cmd.bindDescriptorSet(setIndex, this._frameSet);
-            cmd.bindPipelineState(this._corePipelines.scatter);
-            cmd.dispatch(this._activeDispatch);
-            cmd.bindPipelineState(this._corePipelines.finalize);
-            cmd.dispatch(SINGLE_DISPATCH);
-        });
+            commands.push({ pipeline: this._corePipelines.scatter, set, slot, info: this._workDispatch });
+        }
+
+        runParticleComputePass(this._device, 'simulation', this._state, this, commands);
+        if (requested > 0) {
+            this._knownEmpty = false;
+        }
         this._activeBound = simBound;
         this._totalRequested += requested;
         this._tick++;
@@ -322,15 +345,19 @@ export class ParticleComputeSimulation {
 
     public async readCount (): Promise<number> {
         this._assertAlive();
-        flushParticleComputeCommands(this._device);
+        if (this._knownEmpty) return 0;
+
         const epoch = this._epoch;
         const requestedAtStart = this._totalRequested;
         const wordBytes = Uint32Array.BYTES_PER_ELEMENT;
-        const bytes = await this._device.readBuffer(this._control, ComputeSimControlOffset.LIVE_COUNT * wordBytes, wordBytes);
+        const bytes = await readParticleComputeCount(this._device, this._control, ComputeSimControlOffset.LIVE_COUNT * wordBytes, this._state);
         const count = new Uint32Array(bytes)[0];
         if (!this._destroyed && this._epoch === epoch) {
             const addedAfter = this._totalRequested - requestedAtStart;
             this._activeBound = Math.min(this._activeBound, Math.min(this.capacity, count + addedAfter));
+            if (count === 0 && addedAfter === 0) {
+                this._knownEmpty = true;
+            }
         }
         return count;
     }
@@ -340,30 +367,29 @@ export class ParticleComputeSimulation {
         if (!Number.isFinite(initialTime)) {
             throw new RangeError('Invalid particle initial time');
         }
+        flushParticleComputeCommands(this._device, this._state);
         this._epoch++;
         this._tick = 0;
         this._activeBound = 0;
         this._totalRequested = 0;
-        this._paramWords[FrameParamWord.ACTIVE_GROUPS] = this._groups;
+        this._knownEmpty = true;
         this._paramFloats[FrameParamWord.PRESERVE_ARC] = preserveArc ? 1 : 0;
         this._paramFloats[FrameParamWord.INITIAL_TIME] = initialTime;
+        this._parameters.update(this._paramWords.buffer, FRAME_PARAM_SIZE);
 
-        const set = this._frameSet;
-        const pipeline = this._corePipelines.initialize;
-        const dispatch = this._fullDispatch;
-        runParticleComputePass(this._device, this, () => {
-            this._parameters.update(this._paramWords.buffer, FRAME_PARAM_SIZE);
-        }, (cmd) => {
-            cmd.bindDescriptorSet(this._shared.setIndex, set);
-            cmd.bindPipelineState(pipeline);
-            cmd.dispatch(dispatch);
-        });
+        runParticleComputePass(this._device, 'simulation', this._state, null, [{
+            pipeline: this._corePipelines.initialize,
+            set: this._frameSet,
+            slot: this._shared.setIndex,
+            info: this._fullDispatch,
+        }]);
     }
 
     public destroy (): void {
         if (this._destroyed) return;
+
         this._destroyed = true;
-        flushParticleComputeCommands(this._device);
+        flushParticleComputeCommands(this._device, this._state);
         this._scanLevels.length = 0;
         this._spawnPipelines.clear();
         this._updatePipelines.clear();
@@ -385,6 +411,8 @@ export class ParticleComputeSimulation {
         set.bindBuffer(bindings.Control, this._control);
         set.bindBuffer(bindings.BirthWords, this._births);
         set.bindBuffer(bindings.ModuleWords, this._modules);
+        set.bindBuffer(bindings.WorkDispatch, this._workArgs);
+        set.bindBuffer(bindings.LiveDispatch, this._liveArgs);
         set.update();
         return set;
     }
@@ -410,6 +438,7 @@ export class ParticleComputeSimulation {
 
     private _ensureBirthCapacity (batchCount: number): void {
         if (batchCount * BIRTH_BATCH_WORDS <= this._birthWords.length) return;
+
         const capacity = 2 ** Math.ceil(Math.log2(batchCount));
         const words = new Uint32Array(capacity * BIRTH_BATCH_WORDS);
         this._births = this._replaceStorage(this._births, words.byteLength, this._shared.bindings.BirthWords);
@@ -419,7 +448,7 @@ export class ParticleComputeSimulation {
 
     private _replaceStorage (old: Buffer, size: number, binding: number): Buffer {
         validateParticleComputeBuffer(this._device, size, 'Particle simulation');
-        flushParticleComputeCommands(this._device);
+        flushParticleComputeCommands(this._device, this._state);
         const next = this._device.createBuffer(new BufferInfo(BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_DST, MemoryUsageBit.DEVICE, size, 4));
         this._frameSet.bindBuffer(binding, next);
         this._frameSet.update();
@@ -434,6 +463,7 @@ export class ParticleComputeSimulation {
 
     private _uploadModules (data: Float32Array, version?: number): void {
         if (this._lastModuleRef === data && this._lastModuleVersion === version) return;
+
         if (data.byteLength > this._modules.size) {
             const size = 2 ** Math.ceil(Math.log2(data.byteLength));
             this._modules = this._replaceStorage(this._modules, size, this._shared.bindings.ModuleWords);

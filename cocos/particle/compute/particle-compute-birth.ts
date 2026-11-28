@@ -59,7 +59,7 @@ export function compileParticleComputeBirth (ps: ParticleSystem, count: number, 
     const world = ps.simulationSpace === ParticleSpace.World;
     const offsets = ComputeBirthOffset;
     data[offsets.EMIT_DT] = emitDt;
-    data[offsets.NORMALIZED_TIME] = (ps.time % ps.duration) / ps.duration;
+    data[offsets.NORMALIZED_TIME] = ps.duration > 0 ? (ps.time % ps.duration) / ps.duration : 0;
     data[offsets.SHAPE_ENABLED] = shape?.enable ? 1 : 0;
     data[offsets.WORLD_SPACE] = world ? 1 : 0;
     data[offsets.RENDER_MODE] = ps.renderer.renderMode;

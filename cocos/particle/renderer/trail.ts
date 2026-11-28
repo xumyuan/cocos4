@@ -189,6 +189,8 @@ export default class TrailModule {
             return;
         }
         if (owner.processor?.ownsTrail) {
+            if (val === this._enable) return;
+
             this._enable = val;
             owner.processor.updateTrailMaterial();
             owner.processor.setTrailEnabled?.(val);

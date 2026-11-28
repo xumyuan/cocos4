@@ -24,6 +24,7 @@ import { ParticleComputeModuleConfigTracker, ParticleComputeTrailConfigTracker }
 
 const _gravityVec = new Vec3();
 const _gravityMatrix = new Mat4();
+const DRAIN_POLL_INTERVAL = 15;
 
 /** GPU time values are f32; anything that overflows or is NaN becomes 0. */
 function finiteF32 (value: number): number {
@@ -353,10 +354,11 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     private _birthRevision = 0;
     private _committedBirthRevision = 0;
     private _pollPending = false;
+    private _nextDrainPoll = 0;
     private _disposed = false;
     private _trail: ParticleComputeTrail | null = null;
+    private _trailMaterial: Material | null = null;
     private _computeTrailModel: scene.Model | null = null;
-    private _trailSubMesh: RenderingSubMesh | null = null;
     private _moduleVersion = 0;
     private readonly _gravityComponents: [number, number, number] = [0, -9.8, 0];
     private readonly _moduleTracker = new ParticleComputeModuleConfigTracker();
@@ -436,7 +438,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             next.destroy();
             throw error;
         }
-        // Reset now so births emitted later in this frame belong to the new simulation.
+        this._destroyComputeTrail();
         this._resetRendererState();
         previous.destroy();
         this._simulation = next;
@@ -449,6 +451,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         }
         const ps = this._particleSystem;
         if (!ps || count <= 0 || ps.capacity === 0) return true;
+
         if (this._births.length >= 1024) {
             throw new RangeError('Too many particle emission batches before a simulation update');
         }
@@ -473,11 +476,11 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     public updateParticles (dt: number): number {
         const ps = this._particleSystem;
         if (!ps || !this._simulation) return 0;
+
         const stepDt = Math.max(0, finiteF32(dt));
         const systemTime = finiteF32(ps.time);
 
         if (this._simulation.capacity !== Math.max(1, ps.capacity)) {
-            // Preserve births emitted earlier in this update before a direct backing-field capacity edit.
             const pendingBirths = this._births.slice();
             this.onCapacityChanged(ps.capacity);
             if (pendingBirths.length > 0 && ps.capacity > 0) {
@@ -498,8 +501,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
         _gravityVec.set(0, -9.8, 0);
         if (ps.simulationSpace === ParticleSpace.Local) {
-            // Apply parent world rotation then local rotation to match ParticleSystemRendererCPU
-            // even under non-uniform parent scale, where node.worldRotation is matrix-decomposed.
             if (ps.node.parent) {
                 Mat4.fromQuat(_gravityMatrix, ps.node.parent.worldRotation);
                 _gravityMatrix.transpose();
@@ -531,9 +532,8 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             this._model.enabled = this._mayHaveParticles;
         }
 
-        // No future automatic births: a delayed zero is authoritative until an
-        // emit/clear/restart changes the revision or epoch. Rendering never waits.
-        if (!ps.isEmitting && this._mayHaveParticles && !this._pollPending) {
+        if (!ps.isEmitting && this._mayHaveParticles && !this._pollPending && this._simulation.tickId >= this._nextDrainPoll) {
+            this._nextDrainPoll = this._simulation.tickId + DRAIN_POLL_INTERVAL;
             this._pollPending = true;
             const pollEpoch = this._epoch;
             const finish = (): void => {
@@ -541,7 +541,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
                     this._pollPending = false;
                 }
             };
-            // Both paths release this epoch's poll without requiring ES2018 Promise.finally.
             this.getParticleCountAsync().then(finish, finish);
         }
         return this._mayHaveParticles ? -1 : 0;
@@ -554,6 +553,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
                 this._simulation.counterBuffer,
                 this._simulation.tickId,
                 this._simulation.activeBound,
+                this._simulation.liveDispatchBuffer,
             );
         }
     }
@@ -585,14 +585,25 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             ps.setMaterialInstance(material, 1);
         }
 
-        if (!material.passes.length) {
+        const builtin = builtinResMgr.get<Material>('default-trail-material');
+        const supported = material.effectAsset === builtin?.effectAsset || material.passes.every(
+            (pass) => pass.shaderInfo.descriptors.some((set) => set.buffers.some((buffer) => buffer.name === 'TrailDrawHistory')),
+        );
+        if (!material.passes.length || !supported) {
+            if (!supported) {
+                warn('Compute particle trails require a material that reads TrailDrawHistory.');
+            }
+            this._trailMaterial = null;
             this._destroyComputeTrail();
             return null;
         }
 
         material.recompileShaders({
+            CC_PARTICLE_TRAIL_PULL: 1,
             CC_USE_WORLD_SPACE: ps.simulationSpace === ParticleSpace.World || ps._trailModule.space === ParticleSpace.World,
         });
+        this._trailMaterial = material;
+        this._trail?.bindDrawBuffers(material.passes);
         this._computeTrailModel?.setSubModelMaterial(0, material);
         return material;
     }
@@ -606,7 +617,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     }
 
     public enableModule (name: string, _enabled: boolean, _module: IParticleModule): void {
-        // TextureAnimationModule already refreshes the material in its enable setter.
         if (name === PARTICLE_MODULE_NAME.ROTATION) {
             this.updateMaterialParams();
         }
@@ -697,6 +707,11 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             this._disableComputeTrail();
             return;
         }
+        const material = this._trailMaterial ?? this.updateTrailMaterial();
+        if (!material?.passes.length) {
+            this._disableComputeTrail();
+            return;
+        }
         this._trailEnabled = true;
         const tracker = this._trailTracker ?? (this._trailTracker = new ParticleComputeTrailConfigTracker());
         const recompiled = tracker.check(module);
@@ -711,24 +726,17 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         const compiled = this._compiledTrail!;
         const maxPoints = ps.renderer.computeTrailMaxPoints;
         if (!this._trail || this._trail.capacity !== simulation.capacity || this._trail.maxPoints !== maxPoints) {
+            const next = new ParticleComputeTrail(deviceManager.gfxDevice, simulation, maxPoints, compiled);
+            let model: scene.Model;
+            try {
+                model = this._createTrailModel(next, material);
+            } catch (error) {
+                next.destroy();
+                throw error;
+            }
             this._destroyComputeTrail();
-            const material = this.updateTrailMaterial();
-            if (!material) return;
-
-            this._trail = new ParticleComputeTrail(deviceManager.gfxDevice, simulation.capacity, maxPoints, compiled);
-            this._computeTrailModel = cclegacy.director.root.createModel(scene.Model);
-            const model = this._computeTrailModel!;
-            model.node = model.transform = ps.node;
-            model.visFlags = ps.visibility;
-            // Buffers are borrowed from the Trail driver; its destroy owns them.
-            this._trailSubMesh = new RenderingSubMesh([this._trail.vertexBuffer], [
-                new Attribute(AttributeName.ATTR_POSITION, Format.RGB32F),
-                new Attribute(AttributeName.ATTR_TEX_COORD, Format.RGBA32F),
-                new Attribute(AttributeName.ATTR_TEX_COORD1, Format.RGB32F),
-                new Attribute(AttributeName.ATTR_COLOR, Format.RGBA8, true),
-            ], PrimitiveMode.TRIANGLE_LIST, this._trail.indexBuffer, this._trail.indirectBuffer, false);
-            this._trailSubMesh.iaInfo.gpuIndirect = { offset: 0, count: 1, stride: 20 };
-            model.initSubModel(0, this._trailSubMesh, material);
+            this._trail = next;
+            this._computeTrailModel = model;
         } else if (recompiled) {
             if (!this.updateTrailMaterial()) return;
 
@@ -736,17 +744,31 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         }
         const toWorld = ps.simulationSpace === ParticleSpace.Local && compiled.space === ParticleSpace.World;
         this._trail.update(
-            simulation.stateBuffer,
-            simulation.counterBuffer,
             dt,
             toWorld ? ps.node.worldMatrix : undefined,
             systemTime,
             ps.simulationSpace,
-            simulation.activeBound ?? simulation.capacity,
         );
         this._computeTrailModel!.enabled = this._mayHaveParticles;
         if (this._model?.scene && !this._computeTrailModel!.scene) {
             ps._getRenderScene().addModel(this._computeTrailModel!);
+        }
+    }
+
+    private _createTrailModel (trail: ParticleComputeTrail, material: Material): scene.Model {
+        const ps = this._particleSystem!;
+        trail.bindDrawBuffers(material.passes);
+        const model: scene.Model = cclegacy.director.root.createModel(scene.Model);
+        try {
+            model.node = model.transform = ps.node;
+            model.visFlags = ps.visibility;
+            const subMesh = new RenderingSubMesh([], [], PrimitiveMode.TRIANGLE_LIST, trail.indexBuffer, trail.indirectBuffer, false);
+            subMesh.iaInfo.gpuIndirect = { offset: 0, count: 1, stride: 20 };
+            model.initSubModel(0, subMesh, material);
+            return model;
+        } catch (error) {
+            cclegacy.director.root.destroyModel(model);
+            throw error;
         }
     }
 
@@ -758,14 +780,13 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             cclegacy.director.root.destroyModel(this._computeTrailModel);
             this._computeTrailModel = null;
         }
-        // RenderingSubMesh.destroy would destroy borrowed buffers a second time.
-        this._trailSubMesh = null;
         this._trail?.destroy();
         this._trail = null;
     }
 
     public beforeRender (): void {
         if (!this._model || !this._simulation || !this.hasAliveParticles()) return;
+
         (this._model as ParticleComputeModel).setTextureAnimationEnabled(!!this._particleSystem?._textureAnimationModule?.enable);
         this._bindState();
         this._model.updateIA(0);
@@ -777,16 +798,19 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     public hasAliveParticles (): boolean { return this._mayHaveParticles || this._births.length > 0; }
 
     public getParticleCountInfo (): ParticleCountInfo {
-        return { value: this._lastCount,
+        return {
+            value: this._lastCount,
             valid: this._countValid,
             stale: !this._countValid || this._births.length > 0 || this._countTick !== (this._simulation?.tickId ?? 0),
             tickId: this._countTick,
-            epoch: this._epoch };
+            epoch: this._epoch,
+        };
     }
 
     public async getParticleCountAsync (): Promise<number> {
         const simulation = this._simulation;
         if (!simulation) return 0;
+
         const epoch = this._epoch;
         const revision = this._birthRevision;
         const committedRevision = this._committedBirthRevision;
@@ -801,8 +825,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
                     this._mayHaveParticles = false;
                 }
             } else if (tick > this._countTick || !this._countValid) {
-                // New births arrived or were committed while reading back: update the latest GPU count
-                // snapshot without marking it authoritative for drain termination.
                 this._lastCount = count;
                 this._countTick = tick;
             }
@@ -816,6 +838,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     }
 
     private _resetRendererState (): void {
+        this._nextDrainPoll = 0;
         this._epoch++;
         this._pollPending = false;
         this._births.length = 0;
@@ -841,6 +864,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
     public onDestroy (): void {
         if (this._disposed) return;
+
         this._disposed = true;
         this._inited = false;
         this._epoch++;
