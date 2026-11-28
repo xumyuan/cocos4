@@ -145,6 +145,21 @@ import { WebProgramLibrary } from './web-program-library';
 import { recordCommand, RenderQueue as RenderExeQueue } from './web-pipeline-types';
 import { SpotLight, SphereLight } from '../../render-scene/scene';
 
+export interface ComputeCommand {
+    readonly pipeline: PipelineState;
+    readonly set: DescriptorSet;
+    readonly slot: number;
+    readonly info: DispatchInfo;
+}
+
+export class RawComputePass extends ComputePass {}
+
+export class RawDispatch extends Dispatch {
+    constructor (readonly command: ComputeCommand) {
+        super();
+    }
+}
+
 class ResourceVisitor implements ResourceGraphVisitor {
     name: string;
     constructor (resName = '') {
@@ -521,7 +536,9 @@ class DeviceComputeQueue implements RecordingInterface {
         this.queueHint = renderQueue.hint;
         this.queueId = id;
         this._devicePass = devicePass;
-        this._phaseID = cclegacy.rendering.getPhaseID(devicePass.passID, context.renderGraph.getLayout(id));
+        this._phaseID = devicePass.passID === 0xFFFFFFFF
+            ? 0xFFFFFFFF
+            : cclegacy.rendering.getPhaseID(devicePass.passID, context.renderGraph.getLayout(id));
     }
     get phaseID (): number { return this._phaseID; }
     set layoutID (value: number) {
@@ -1101,7 +1118,7 @@ class DeviceComputePass implements RecordingInterface {
     constructor (passInfo: ComputePassInfo) {
         this._computeInfo = passInfo;
         this._layoutName = context.renderGraph.getLayout(passInfo.id);
-        this._passID = cclegacy.rendering.getPassID(this._layoutName);
+        this._passID = passInfo.pass instanceof RawComputePass ? 0xFFFFFFFF : cclegacy.rendering.getPassID(this._layoutName);
 
         for (const cv of passInfo.pass.computeViews) {
             let resTex = context.deviceTextures.get(cv[0]);
@@ -1117,7 +1134,9 @@ class DeviceComputePass implements RecordingInterface {
         }
     }
     preRecord (): void {
-        context.passDescriptorSet = getDescriptorSetDataFromLayout(this.layoutName)!.descriptorSet;
+        context.passDescriptorSet = this._computeInfo.pass instanceof RawComputePass
+            ? null
+            : getDescriptorSetDataFromLayout(this.layoutName)!.descriptorSet;
     }
     postRecord (): void {
         // nothing to do
@@ -1154,6 +1173,8 @@ class DeviceComputePass implements RecordingInterface {
 
     // record common buffer
     record (): void {
+        if (this._computeInfo.pass instanceof RawComputePass) return;
+
         const cmdBuff = context.commandBuffer;
         if (context.passDescriptorSet) {
             cmdBuff.bindDescriptorSet(
@@ -1612,7 +1633,7 @@ class ExecutorContext {
         this.pools = new ExecutorPools();
         this.culling = new SceneCulling();
         this.passDescriptorSet = descriptorSet;
-        this.profilerDescriptorSet = getDescriptorSetDataFromLayout('default')!.descriptorSet!;
+        this.profilerDescriptorSet = getDescriptorSetDataFromLayout('default')?.descriptorSet ?? null!;
     }
     reset (): void {
         this.culling.clear();
@@ -1734,6 +1755,7 @@ export class Executor {
         culling.uploadInstancing(cmdBuff);
         if (!this._visitor) this._visitor = new RenderVisitor();
         depthFirstSearch(this._visitor.graphView, this._visitor, this._visitor.colorMap);
+        this._visitor.flushCompute();
         cmdBuff.end();
         context.device.queue.submit([cmdBuff]);
     }
@@ -1898,6 +1920,14 @@ class PreRenderVisitor extends BaseRenderVisitor implements RenderGraphVisitor {
     }
     dispatch (value: Dispatch): void {
         if (!context.device.hasFeature(Feature.COMPUTE_SHADER)) return;
+        if (value instanceof RawDispatch) {
+            const cmdBuff = context.commandBuffer;
+            const { pipeline, set, slot, info } = value.command;
+            cmdBuff.bindPipelineState(pipeline);
+            cmdBuff.bindDescriptorSet(slot, set);
+            cmdBuff.dispatch(info);
+            return;
+        }
         let pso: PipelineState | null = null;
         const devicePass = this.currPass as DeviceComputePass;
         const pass = value.material?.passes[value.passID];
@@ -1924,8 +1954,14 @@ class PreRenderVisitor extends BaseRenderVisitor implements RenderGraphVisitor {
 }
 
 class PostRenderVisitor extends BaseRenderVisitor implements RenderGraphVisitor {
+    private _pendingCompute = false;
     constructor () {
         super();
+    }
+    flushCompute (): void {
+        if (!this._pendingCompute) return;
+        this._pendingCompute = false;
+        (context.commandBuffer as any).submitComputePass?.();
     }
     clear (value: ClearView[]): void {
         // do nothing
@@ -1950,9 +1986,13 @@ class PostRenderVisitor extends BaseRenderVisitor implements RenderGraphVisitor 
         // do nothing
     }
     compute (value: ComputePass): void {
-        if (!context.device.hasFeature(Feature.COMPUTE_SHADER)) return;
-        const cmdBuff = context.commandBuffer;
-        (cmdBuff as any).submitComputePass();
+        if (!context.renderGraph.getValid(this.passID) || !context.device.hasFeature(Feature.COMPUTE_SHADER)) return;
+        if (value instanceof RawComputePass) {
+            this._pendingCompute = true;
+            return;
+        }
+        this._pendingCompute = false;
+        (context.commandBuffer as any).submitComputePass?.();
     }
     resolve (value: ResolvePass): void {
         // do nothing
@@ -1995,13 +2035,20 @@ export class RenderVisitor extends DefaultVisitor {
 
     get graphView (): ReferenceGraphView<RenderGraph> { return this._graphView; }
     get colorMap (): VectorGraphColorMap { return this._colorMap; }
+    flushCompute (): void {
+        this._postVisitor.flushCompute();
+    }
     discoverVertex (u: number, gv: ReferenceGraphView<RenderGraph>): void {
         const g = gv.g;
+        if (g.getParent(u) === g.N && !(g.object(u) instanceof RawComputePass)) {
+            this._postVisitor.flushCompute();
+        }
         this._preVisitor.applyID(u);
         g.visitVertex(this._preVisitor, u);
     }
     finishVertex (v: number, gv: ReferenceGraphView<RenderGraph>): void {
         const g = gv.g;
+        this._postVisitor.applyID(v);
         g.visitVertex(this._postVisitor, v);
     }
 }

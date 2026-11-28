@@ -34,7 +34,7 @@ import { PipelineSceneData } from '../pipeline-scene-data';
 import { Model, Camera, PCFType, ProbeType, DirectionalLight, PointLight, RangedDirectionalLight, SphereLight, SpotLight } from '../../render-scene/scene';
 import { Light, LightType } from '../../render-scene/scene/light';
 import { DescriptorSetData, LayoutGraphData } from './layout-graph';
-import { Executor } from './executor';
+import { Executor, RawComputePass, RawDispatch, type ComputeCommand } from './executor';
 import { RenderWindow } from '../../render-scene/core/render-window';
 import { MacroRecord, RenderScene } from '../../render-scene';
 import { GlobalDSManager } from '../global-descriptor-set-manager';
@@ -822,6 +822,17 @@ export class WebComputeQueueBuilder extends WebSetter implements ComputeQueueBui
             this._vertID,
         );
     }
+    addRawDispatch (command: ComputeCommand, name = 'Dispatch'): void {
+        this._renderGraph.addVertex<RenderGraphValue.Dispatch>(
+            RenderGraphValue.Dispatch,
+            new RawDispatch(command),
+            name,
+            '',
+            emptyRenderData,
+            !DEBUG,
+            this._vertID,
+        );
+    }
     private _renderGraph: RenderGraph;
     private _queue: RenderQueue;
     private _pipeline: PipelineSceneData;
@@ -1223,6 +1234,21 @@ export class WebPipeline extends WebSetter implements BasicPipeline {
         const result = pipelinePool.computePassBuilder.add();
         result.update(data, this._renderGraph!, this._lg, this._resourceGraph, vertID, pass, this._pipelineSceneData);
         setComputeConstants(result, passName);
+        return result;
+    }
+
+    public addRawComputePass (passName: string): WebComputePassBuilder {
+        const pass = new RawComputePass();
+        const vertID = this._renderGraph!.addVertex<RenderGraphValue.Compute>(
+            RenderGraphValue.Compute,
+            pass,
+            passName,
+            '',
+            emptyRenderData,
+            !DEBUG,
+        );
+        const result = pipelinePool.computePassBuilder.add();
+        result.update(emptyRenderData, this._renderGraph!, this._lg, this._resourceGraph, vertID, pass, this._pipelineSceneData);
         return result;
     }
 

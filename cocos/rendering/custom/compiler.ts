@@ -33,6 +33,7 @@ import {
     RenderGraphValue,
 } from './render-graph';
 import { AccessType, ResourceResidency, SceneFlags } from './types';
+import { RawComputePass, RawDispatch } from './executor';
 
 const readViews: Map<string, RasterView> = new Map();
 class PassVisitor implements RenderGraphVisitor {
@@ -425,6 +426,22 @@ export class Compiler {
         context.pipeline.resourceUses.length = 0;
         this._visitor.colorMap.colors.length = context.resourceGraph.nv();
         depthFirstSearch(this._resourceGraph, this._visitor, this._visitor.colorMap);
+        for (const v of rg.v()) {
+            const obj = rg.object(v);
+            if (obj instanceof RawComputePass) {
+                rg.setValid(v, false);
+            } else if (obj instanceof RawDispatch) {
+                rg.setValid(v, true);
+                const queueId = rg.getParent(v);
+                if (queueId !== rg.N) {
+                    rg.setValid(queueId, true);
+                    const passId = rg.getParent(queueId);
+                    if (passId !== rg.N) {
+                        rg.setValid(passId, true);
+                    }
+                }
+            }
+        }
     }
 }
 const context = new CompilerContext();

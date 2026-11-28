@@ -116,6 +116,13 @@ export enum DirectorEvent {
     BEFORE_COMMIT = 'director_before_commit',
 
     /**
+     * @en The event which will be triggered before the custom render pipeline begins setup.
+     * @zh 自定义渲染管线开始构建前触发的事件。
+     * @event BEFORE_PIPELINE_SETUP
+     */
+    BEFORE_PIPELINE_SETUP = 'director_before_pipeline_setup',
+
+    /**
      * @en The event which will be triggered before the render pipeline processes the render scene.
      * @zh 当前帧将渲染场景提交到渲染管线之前所触发的事件。
      * @event BEFORE_RENDER
@@ -245,6 +252,13 @@ export class Director extends EventTarget {
      * @event Director.EVENT_BEFORE_COMMIT
      */
     public static readonly EVENT_BEFORE_COMMIT = DirectorEvent.BEFORE_COMMIT;
+
+    /**
+     * @en The event which will be triggered before the custom render pipeline begins setup.
+     * @zh 自定义渲染管线开始构建前触发的事件。
+     * @event Director.EVENT_BEFORE_PIPELINE_SETUP
+     */
+    public static readonly EVENT_BEFORE_PIPELINE_SETUP = DirectorEvent.BEFORE_PIPELINE_SETUP;
 
     /**
      * @en The event which will be triggered before the render pipeline processes the render scene.
@@ -822,6 +836,7 @@ export class Director extends EventTarget {
         const cameras = this._root.cameraList;
 
         ppl.beginSetup();
+        this.emit(DirectorEvent.BEFORE_PIPELINE_SETUP, ppl);
         const builder = cclegacy.rendering.getCustomPipeline(macro.CUSTOM_PIPELINE_NAME);
         cclegacy.rendering.dispatchResizeEvents(cameras, builder, ppl);
         builder.setup(cameras, ppl);
