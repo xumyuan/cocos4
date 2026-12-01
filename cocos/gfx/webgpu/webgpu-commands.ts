@@ -641,38 +641,18 @@ export function WebGPUCmdFuncUpdateBuffer (
         if (gpuBuffer.usage & BufferUsageBit.INDIRECT) {
             gpuBuffer.indirects.length = 0;
         }
-        const nativeDevice: GPUDevice = device.nativeDevice!;
-        let buff = buffer as ArrayBuffer;
-        let rawBuffer: ArrayBuffer;
+        if (size === 0) return;
 
-        // arraybuffer size not equal to buff.bytelength, so new another array
-        buff = buff.slice(0, size);
-
-        if ('buffer' in buff) {
-            // es-lint as any
-            rawBuffer = (buff as any).buffer;
-        } else {
-            rawBuffer = buff;
+        let bytes = ArrayBuffer.isView(buffer)
+            ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+            : new Uint8Array(buffer as ArrayBuffer);
+        if (bytes.byteLength < size) {
+            const padded = new Uint8Array(size);
+            padded.set(bytes);
+            bytes = padded;
         }
 
-        if (rawBuffer.byteLength !== size) {
-            rawBuffer = rawBuffer.slice(0, size);
-        }
-        // Buffer.gpubuffer may not able to be mapped directly, so staging buffer here.
-        const stagingBuffer = nativeDevice.createBuffer({
-            label: `staging buffer ${size}`,
-            size,
-            usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
-            mappedAtCreation: true,
-        });
-        const mappedRange = stagingBuffer.getMappedRange();
-        new Uint8Array(mappedRange).set(new Uint8Array(rawBuffer));
-        stagingBuffer.unmap();
-        const commandEncoder = nativeDevice.createCommandEncoder();
-        commandEncoder.copyBufferToBuffer(stagingBuffer, 0, gpuBuffer.gpuBuffer as GPUBuffer, offset, size);
-        const commandBuffer = commandEncoder.finish();
-        nativeDevice.queue.submit([commandBuffer]);
-        stagingBuffer.destroy();
+        device.nativeDevice!.queue.writeBuffer(gpuBuffer.gpuBuffer!, offset, bytes, 0, size);
     }
 }
 
