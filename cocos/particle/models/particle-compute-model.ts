@@ -74,14 +74,24 @@ export default class ParticleComputeModel extends ParticleBatchModel {
     private _boundCounters: Buffer | null = null;
     private readonly _prepareParamData = new Uint32Array(4);
     private readonly _directDispatch = new DispatchInfo(1, 1, 1);
-    private _indirectDispatch: DispatchInfo | null = null;
     private _simulationState: Buffer | null = null;
     private _simulationCounters: Buffer | null = null;
-    private _simulationLiveDispatch: Buffer | null = null;
     private _simulationRevision = 0;
     private _simulationActiveBound: number | undefined = undefined;
     private _renderDirty = true;
     private _textureAnimation = false;
+
+    public get dynamicVertices (): Buffer | null { return this._dynamicVertices; }
+
+    public get drawArguments (): Buffer | null { return this._indexedArguments; }
+
+    public get indexCount (): number { return this._computeIndexCount; }
+
+    public get textureAnimation (): boolean { return this._textureAnimation; }
+
+    public markRendered (): void {
+        this._renderDirty = false;
+    }
 
     public setCapacity (capacity: number): void {
         if (capacity !== 0) {
@@ -146,20 +156,17 @@ export default class ParticleComputeModel extends ParticleBatchModel {
         counters: Buffer,
         revision?: number,
         activeBound?: number,
-        liveDispatch?: Buffer,
     ): void {
         const nextRevision = revision ?? this._simulationRevision;
         if (this._simulationState !== state
             || this._simulationCounters !== counters
-            || this._simulationRevision !== nextRevision
-            || this._simulationLiveDispatch !== (liveDispatch ?? null)) {
+            || this._simulationRevision !== nextRevision) {
             this._renderDirty = true;
         }
         this._simulationState = state;
         this._simulationCounters = counters;
         this._simulationRevision = nextRevision;
         this._simulationActiveBound = activeBound;
-        this._simulationLiveDispatch = liveDispatch ?? null;
     }
 
     public setTextureAnimationEnabled (enabled: boolean): void {
@@ -180,7 +187,6 @@ export default class ParticleComputeModel extends ParticleBatchModel {
             this._simulationCounters,
             this._textureAnimation,
             this._simulationActiveBound ?? this._computeCapacity,
-            this._simulationLiveDispatch,
         );
         this._renderDirty = false;
     }
@@ -190,7 +196,6 @@ export default class ParticleComputeModel extends ParticleBatchModel {
         counters: Buffer,
         textureAnimation: boolean,
         activeBound: number,
-        liveDispatch: Buffer | null,
     ): void {
         const vertexBuffer = this._dynamicVertices!;
         const indirectBuffer = this._indexedArguments!;
@@ -240,28 +245,22 @@ export default class ParticleComputeModel extends ParticleBatchModel {
             this._boundCounters = counters;
         }
 
-        let info: DispatchInfo;
-        if (liveDispatch) {
-            if (!this._indirectDispatch || this._indirectDispatch.indirectBuffer !== liveDispatch) {
-                this._indirectDispatch = new DispatchInfo(0, 0, 0, liveDispatch);
-            }
-            info = this._indirectDispatch;
-        } else {
-            const clamped = Math.min(Math.max(1, this._computeCapacity), Math.max(0, activeBound));
-            const activeGroups = Math.max(1, Math.ceil(clamped / PARTICLE_COMPUTE_WORKGROUP_SIZE));
-            setParticleComputeDispatch(this._device, this._directDispatch, activeGroups);
-            info = this._directDispatch;
-        }
+        const capacity = activeBound > 0 ? this._computeCapacity : 0;
+        const groups = Math.max(1, Math.ceil(capacity / PARTICLE_COMPUTE_WORKGROUP_SIZE));
+        setParticleComputeDispatch(this._device, this._directDispatch, groups);
 
         runParticleComputePass(this._device, 'render', state, this, [{
             pipeline: shared.pipeline,
             set: this._prepareSet,
             slot: shared.setIndex,
-            info,
+            info: this._directDispatch,
         }]);
     }
 
     public clear (): void {
+        if (this._simulationState) {
+            flushParticleComputeCommands(this._device, this._simulationState);
+        }
         discardParticleRenderPrepare(this._device, this);
         this._indexedArguments?.update(new Uint32Array(5));
         this._renderDirty = false;
@@ -278,11 +277,13 @@ export default class ParticleComputeModel extends ParticleBatchModel {
         this._computeMesh = null;
         this._simulationState = null;
         this._simulationCounters = null;
-        this._simulationLiveDispatch = null;
         super.doDestroy();
     }
 
     private _destroyPrepareResources (): void {
+        if (this._simulationState) {
+            flushParticleComputeCommands(this._device, this._simulationState);
+        }
         discardParticleRenderPrepare(this._device, this);
         if (this._boundState) {
             flushParticleComputeCommands(this._device, this._boundState);
@@ -293,7 +294,6 @@ export default class ParticleComputeModel extends ParticleBatchModel {
         this._prepareParams = null;
         this._boundState = null;
         this._boundCounters = null;
-        this._indirectDispatch = null;
     }
 
     private _rebuildComputeGeometry (): void {

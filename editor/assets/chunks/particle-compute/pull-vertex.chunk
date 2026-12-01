@@ -29,7 +29,7 @@ void readTrailVertex(uint vertex, out vec3 position, out vec3 tangent, out vec4 
     uint pair = vertex / 2u;
     uint handle = pair / (trailLimits.y + 1u);
     uint j = pair % (trailLimits.y + 1u);
-    uint recordOffset = PARTICLE_TRAIL_CTRL_HEADER_WORDS + trailLimits.z + trailLimits.x + handle * PARTICLE_TRAIL_META_WORDS;
+    uint recordOffset = PARTICLE_TRAIL_CTRL_HEADER_WORDS + trailLimits.z + handle * PARTICLE_TRAIL_META_WORDS;
     uint head = trailControl[recordOffset + PARTICLE_TRAIL_META_HEAD];
     uint count = trailControl[recordOffset + PARTICLE_TRAIL_META_COUNT];
     uint sampleIndex = handle * trailLimits.y + (head + min(j, count - 1u)) % trailLimits.y;

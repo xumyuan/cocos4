@@ -39,6 +39,7 @@ export const ComputeTrailOffset = {
 export const ComputeTrailControlOffset = {
     ...ComputeDrawOffset,
     OVERFLOW: 5,
+    PENDING_OVERFLOW: 6,
     HEADER_WORDS: 8,
 } as const;
 
@@ -62,7 +63,6 @@ const ComputeTrailShaderFeature = {
 
 const TRAIL_SHADERS: ReadonlyArray<{ name: string; singleGroup?: boolean }> = [
     { name: 'clear' },
-    { name: 'map-live' },
     { name: 'update-history' },
     { name: 'scan-counts' },
     { name: 'scan-sums', singleGroup: true },
@@ -177,7 +177,7 @@ export class ParticleComputeTrail {
         const indexBytes = capacity * maxPoints * 6 * 4;
         validateParticleComputeBuffer(device, historyBytes, 'Compute trail history');
         validateParticleComputeBuffer(device, indexBytes, 'Compute trail indices');
-        const controlWords = ComputeTrailControlOffset.HEADER_WORDS + groups + capacity * (1 + ComputeTrailMetaOffset.WORDS);
+        const controlWords = ComputeTrailControlOffset.HEADER_WORDS + groups + capacity * ComputeTrailMetaOffset.WORDS;
         const controlBytes = controlWords * Uint32Array.BYTES_PER_ELEMENT;
         validateParticleComputeBuffer(device, controlBytes, 'Compute trail control');
         return { groups, groupDispatch, controlBytes, historyBytes, indexBytes };
@@ -186,12 +186,10 @@ export class ParticleComputeTrail {
     private readonly _owned: Disposable[] = [];
     private readonly _shared: TrailShared;
     private readonly _state: Buffer;
-    private readonly _counters: Buffer;
     private readonly _paramFloats = new Float32Array(24);
     private readonly _paramWords = new Uint32Array(this._paramFloats.buffer);
     private readonly _groups: number;
     private readonly _groupDispatch: DispatchInfo;
-    private readonly _mapDispatch: DispatchInfo;
     private readonly _singleDispatch = new DispatchInfo(1, 1, 1);
     private _compiled: CompiledParticleComputeTrail;
     private _params!: Buffer;
@@ -216,11 +214,9 @@ export class ParticleComputeTrail {
         }
         const { capacity } = _simulation;
         this._state = _simulation.stateBuffer;
-        this._counters = _simulation.counterBuffer;
         const { groups, groupDispatch, controlBytes, historyBytes, indexBytes } = ParticleComputeTrail.validateBudget(_device, capacity, maxPoints);
         this._groups = groups;
         this._groupDispatch = groupDispatch;
-        this._mapDispatch = groups === 1 ? this._singleDispatch : new DispatchInfo(0, 0, 0, _simulation.liveDispatchBuffer);
         this._compiled = compiled;
         validateParticleComputeBuffer(_device, compiled.data.byteLength, 'Compute trail modules');
 
@@ -242,7 +238,7 @@ export class ParticleComputeTrail {
             this._moduleData = buffer(compiled.data.byteLength, BufferUsageBit.STORAGE);
             this._moduleData.update(compiled.data);
             this._set = own(_device.createDescriptorSet(new DescriptorSetInfo(this._shared.setLayout)));
-            const buffers = [this._params, this._state, this._counters, this._control, this._history, this._moduleData, this._indices];
+            const buffers = [this._params, this._state, _simulation.counterBuffer, this._control, this._history, this._moduleData, this._indices];
             TRAIL_RESOURCES.forEach((name, i) => this._set.bindBuffer(this._shared.bindings[name], buffers[i]));
             this._set.update();
             this._paramWords.set([capacity, maxPoints, this._groups, 0]);
@@ -418,7 +414,7 @@ export class ParticleComputeTrail {
         const features = this._compiled.data[ComputeTrailOffset.SHADER_FEATURES] | 0;
         const commands: ComputeCommand[] = [];
         for (const kernel of TRAIL_SHADERS) {
-            if (kernel.name === 'clear' || (this._groups === 1 && (kernel.name === 'scan-sums' || kernel.name === 'map-live'))) {
+            if (kernel.name === 'clear' || (this._groups === 1 && kernel.name === 'scan-sums')) {
                 continue;
             }
             const defines: MacroRecord = kernel.name === 'update-history' || kernel.name === 'emit-geometry' ? {
@@ -427,7 +423,7 @@ export class ParticleComputeTrail {
                     ? feature.COLOR_OVERTIME_GRADIENT : feature.COLOR_OVER_TRAIL_GRADIENT)),
             } : {};
             const { pipeline } = getParticleComputeProgram(this._device, 'trail', kernel.name, defines);
-            const info = kernel.name === 'map-live' ? this._mapDispatch : kernel.singleGroup ? this._singleDispatch : this._groupDispatch;
+            const info = kernel.singleGroup ? this._singleDispatch : this._groupDispatch;
             commands.push({ pipeline, set: this._set, slot: this._shared.setIndex, info });
         }
         runParticleComputePass(this._device, 'trail', this._state, this, commands);

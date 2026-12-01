@@ -540,6 +540,8 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         this._gravityComponents[0] = _gravityVec.x;
         this._gravityComponents[1] = _gravityVec.y;
         this._gravityComponents[2] = _gravityVec.z;
+        const model = this._model as ParticleComputeModel | null;
+        model?.setTextureAnimationEnabled(!!ps._textureAnimationModule?.enable);
         this._simulation.tick(
             stepDt,
             this._births,
@@ -547,6 +549,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             systemTime,
             this._gravityComponents,
             this._moduleVersion,
+            model ?? undefined,
         );
         if (this._simulation.capacity < this._maxCapacity) {
             this._lifetimeWindow.advance(this._births, moduleData, stepDt);
@@ -556,6 +559,9 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         }
         this._births.length = 0;
         this._bindState();
+        if (model?.dynamicVertices) {
+            model.markRendered();
+        }
         this._updateComputeTrail(stepDt, systemTime);
         if (this._model) {
             this._model.enabled = this._mayHaveParticles;
@@ -656,12 +662,11 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
                 this._simulation.counterBuffer,
                 this._simulation.tickId,
                 this._simulation.activeBound,
-                this._simulation.liveDispatchBuffer,
             );
         }
     }
 
-    public updateRenderData (): void { /* RenderPrepare reads GPU state in beforeRender. */ }
+    public updateRenderData (): void { /* The simulation writes the instance stream during tick. */ }
 
     public setVertexAttributes (): void {
         this._setVertexAttribIns();
