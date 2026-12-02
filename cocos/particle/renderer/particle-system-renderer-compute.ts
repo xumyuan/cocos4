@@ -863,6 +863,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             toWorld ? ps.node.worldMatrix : undefined,
             systemTime,
             ps.simulationSpace,
+            module.lifeTime ?? 1,
         );
         this._computeTrailModel!.enabled = this._mayHaveParticles;
         if (this._model?.scene && !this._computeTrailModel!.scene) {

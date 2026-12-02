@@ -7,15 +7,12 @@ import {
     DescriptorSet, DescriptorSetInfo, Device, DispatchInfo, MemoryUsageBit,
 } from '../../gfx';
 import type { Pass } from '../../render-scene';
-import type { MacroRecord } from '../../render-scene/core/pass-utils';
 import type { ComputeCommand } from '../../rendering/custom/executor';
 import type { ProgramLibrary } from '../../rendering/custom/private';
-import GradientRange from '../animator/gradient-range';
 import { ParticleSpace } from '../enum';
 import { MAX_COMPUTE_TRAIL_POINTS, validateComputeTrailPointCount } from '../renderer/particle-system-renderer-data';
 import {
-    ComputeColorOffset, ComputeColorRange, ComputeScalar, DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES,
-    PACKED_SCALAR_CURVE_COUNT_OFFSET, ParticleComputeCurvePacker,
+    ComputeColorRange, ComputeScalar, ParticleComputeCurvePackOptions, ParticleComputeCurvePacker,
 } from './particle-compute-curves';
 import {
     ComputeDrawOffset, createParticleComputeDispatch, flushParticleComputeCommands, getParticleComputeBindingLayout,
@@ -32,7 +29,6 @@ export const ComputeTrailOffset = {
     WIDTH_FROM_PARTICLE: 3,
     COLOR_FROM_PARTICLE: 4,
     MIN_DISTANCE_SQUARED: 5,
-    SHADER_FEATURES: 6,
     HEADER_WORDS: 16,
 } as const;
 
@@ -53,12 +49,6 @@ export const ComputeTrailMetaOffset = {
     TIP_WIDTH: 6,
     TIP_COLOR: 7,
     WORDS: 8,
-} as const;
-
-const ComputeTrailShaderFeature = {
-    WIDTH_SPLINE: 1 << 0,
-    COLOR_OVERTIME_GRADIENT: 1 << 1,
-    COLOR_OVER_TRAIL_GRADIENT: 1 << 2,
 } as const;
 
 const TRAIL_SHADERS: ReadonlyArray<{ name: string; singleGroup?: boolean }> = [
@@ -86,27 +76,20 @@ export interface CompiledParticleComputeTrail {
     readonly space: ParticleSpace;
 }
 
-interface TrailOptions {
-    samples?: number;
-}
-
 /**
  * @engineInternal
  * Compile module data once; this performs no per-particle CPU work.
  */
 export function compileParticleComputeTrail (
     source: ParticleComputeTrailSource = {},
-    options: TrailOptions = {},
+    options: ParticleComputeCurvePackOptions = {},
 ): CompiledParticleComputeTrail {
     const minDistance = source.minParticleDistance ?? 0.1;
     if (!Number.isFinite(minDistance) || minDistance < 0 || !Number.isFinite(Math.fround(minDistance * minDistance))) {
         throw new RangeError('Trail minimum distance must be finite and nonnegative');
     }
 
-    const packer = new ParticleComputeCurvePacker(
-        ComputeTrailOffset.HEADER_WORDS,
-        options.samples ?? DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES,
-    );
+    const packer = new ParticleComputeCurvePacker(ComputeTrailOffset.HEADER_WORDS, options);
     const { values } = packer;
     const offsets = ComputeTrailOffset;
     values[offsets.WIDTH] = packer.scalar(source.widthRatio, 1);
@@ -115,16 +98,6 @@ export function compileParticleComputeTrail (
     values[offsets.WIDTH_FROM_PARTICLE] = source.widthFromParticle === false ? 0 : 1;
     values[offsets.COLOR_FROM_PARTICLE] = source.colorFromParticle ? 1 : 0;
     values[offsets.MIN_DISTANCE_SQUARED] = minDistance * minDistance;
-
-    const hasSpline = values[values[offsets.WIDTH] + PACKED_SCALAR_CURVE_COUNT_OFFSET] < 0;
-    const isGradient = (slot: number): boolean => {
-        const mode = values[values[slot] + ComputeColorOffset.MODE];
-        return mode !== GradientRange.Mode.Color && mode !== GradientRange.Mode.TwoColors;
-    };
-    const feature = ComputeTrailShaderFeature;
-    values[offsets.SHADER_FEATURES] = (hasSpline ? feature.WIDTH_SPLINE : 0)
-        | (isGradient(offsets.COLOR_OVERTIME) ? feature.COLOR_OVERTIME_GRADIENT : 0)
-        | (isGradient(offsets.COLOR_OVER_TRAIL) ? feature.COLOR_OVER_TRAIL_GRADIENT : 0);
 
     const space = source.space ?? ParticleSpace.World;
     if (space !== ParticleSpace.Local && space !== ParticleSpace.World) {
@@ -352,14 +325,14 @@ export class ParticleComputeTrail {
         worldMatrix: Readonly<Mat4> = Mat4.IDENTITY,
         systemTime = 0,
         simulationSpace = ParticleSpace.World,
+        lifeTime: ComputeScalar = this._compiled.lifeTime,
     ): void {
         this._assertAlive();
         if (simulationSpace !== ParticleSpace.Local && simulationSpace !== ParticleSpace.World) {
             throw new Error('Unsupported trail simulation space');
         }
         const activeBound = this._simulation.activeBound;
-        const source = this._compiled.lifeTime;
-        const lifetime = typeof source === 'number' ? source : source.evaluate(systemTime, 1);
+        const lifetime = typeof lifeTime === 'number' ? lifeTime : lifeTime.evaluate(systemTime, 1);
 
         const clampedLive = Math.min(this.capacity, Math.max(0, activeBound));
         if (clampedLive === 0 && !this._mayHaveHistory) {
@@ -410,19 +383,12 @@ export class ParticleComputeTrail {
     }
 
     private _submit (): void {
-        const feature = ComputeTrailShaderFeature;
-        const features = this._compiled.data[ComputeTrailOffset.SHADER_FEATURES] | 0;
         const commands: ComputeCommand[] = [];
         for (const kernel of TRAIL_SHADERS) {
             if (kernel.name === 'clear' || (this._groups === 1 && kernel.name === 'scan-sums')) {
                 continue;
             }
-            const defines: MacroRecord = kernel.name === 'update-history' || kernel.name === 'emit-geometry' ? {
-                CC_PARTICLE_HAS_SPLINE: Boolean(features & feature.WIDTH_SPLINE),
-                CC_PARTICLE_HAS_GRADIENT: Boolean(features & (kernel.name === 'update-history'
-                    ? feature.COLOR_OVERTIME_GRADIENT : feature.COLOR_OVER_TRAIL_GRADIENT)),
-            } : {};
-            const { pipeline } = getParticleComputeProgram(this._device, 'trail', kernel.name, defines);
+            const { pipeline } = getParticleComputeProgram(this._device, 'trail', kernel.name);
             const info = kernel.singleGroup ? this._singleDispatch : this._groupDispatch;
             commands.push({ pipeline, set: this._set, slot: this._shared.setIndex, info });
         }

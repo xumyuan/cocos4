@@ -12,7 +12,7 @@ import {
     validateParticleComputeBuffer, validateParticleComputeCapacity,
 } from './particle-compute-effect';
 import type { Disposable, ParticleComputeBindingLayout } from './particle-compute-effect';
-import { ComputeModuleOffset, ComputeShaderFeature } from './particle-compute-modules';
+import { ComputeModuleFlag, ComputeModuleOffset } from './particle-compute-modules';
 
 // Words 2–4 and 6–9 retain their legacy offsets for tooling. The fused simulation leaves them unused.
 export const ComputeSimControlOffset = {
@@ -87,7 +87,7 @@ export class ParticleComputeSimulation {
     private readonly _owned: Disposable[] = [];
     private _state!: Buffer;
     private _frameSet!: DescriptorSet;
-    private readonly _stepPipelines = new Map<number, PipelineState>();
+    private readonly _stepPipelines = new Map<boolean, PipelineState>();
     private _ringStep = 0;
     private _pendingPoolWrite = false;
     private readonly _resetCounts = new Uint32Array(2);
@@ -266,8 +266,8 @@ export class ParticleComputeSimulation {
         batches: readonly ParticleComputeBirthBatch[],
         moduleData: Float32Array,
         systemTime: number,
-        gravity: readonly [number, number, number] = DEFAULT_GRAVITY,
-        moduleVersion: number | undefined = undefined,
+        gravity?: readonly [number, number, number],
+        moduleVersion?: number,
         output?: ParticleRenderOutput,
     ): void {
         this._assertAlive();
@@ -296,8 +296,8 @@ export class ParticleComputeSimulation {
             return;
         }
 
-        const features = moduleData[ComputeModuleOffset.SHADER_FEATURES] | 0;
-        const pipeline = this._getStepPipeline(features);
+        const hasNoise = (moduleData[ComputeModuleOffset.FLAGS] & ComputeModuleFlag.NOISE) !== 0;
+        const pipeline = this._getStepPipeline(hasNoise);
         if (this._pendingPoolWrite) {
             // Initialization or migration writes the header that this tick resets on the queue.
             flushParticleComputeCommands(this._device, this._state);
@@ -318,7 +318,7 @@ export class ParticleComputeSimulation {
         this._paramWords[FrameParamWord.RING] = this._ringStep;
         this._paramWords[FrameParamWord.REQUESTED] = requested;
         this._paramWords[FrameParamWord.BATCH_COUNT] = batches.length;
-        this._paramFloats.set(gravity, FrameParamWord.GRAVITY_X);
+        this._paramFloats.set(gravity ?? DEFAULT_GRAVITY, FrameParamWord.GRAVITY_X);
         this._paramFloats[FrameParamWord.DT] = dt;
         this._paramFloats[FrameParamWord.SYSTEM_TIME] = systemTime;
         this._paramWords[FrameParamWord.TICK] = this._tick;
@@ -428,15 +428,13 @@ export class ParticleComputeSimulation {
         return set;
     }
 
-    private _getStepPipeline (features: number): PipelineState {
-        let pipeline = this._stepPipelines.get(features);
+    private _getStepPipeline (hasNoise: boolean): PipelineState {
+        let pipeline = this._stepPipelines.get(hasNoise);
         if (!pipeline) {
             pipeline = getParticleComputeProgram(this._device, 'simulation', 'step', {
-                CC_PARTICLE_HAS_SPLINE: Boolean(features & (ComputeShaderFeature.BIRTH_SPLINE | ComputeShaderFeature.UPDATE_SPLINE)),
-                CC_PARTICLE_HAS_GRADIENT: Boolean(features & (ComputeShaderFeature.BIRTH_GRADIENT | ComputeShaderFeature.UPDATE_GRADIENT)),
-                CC_PARTICLE_HAS_NOISE: Boolean(features & ComputeShaderFeature.NOISE),
+                CC_PARTICLE_HAS_NOISE: hasNoise,
             }).pipeline;
-            this._stepPipelines.set(features, pipeline);
+            this._stepPipelines.set(hasNoise, pipeline);
         }
         return pipeline;
     }

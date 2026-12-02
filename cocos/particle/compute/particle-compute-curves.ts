@@ -2,25 +2,35 @@
 
 import CurveRange from '../animator/curve-range';
 import GradientRange from '../animator/gradient-range';
+import { Gradient } from '../../core/curves/gradient';
+import { Color } from '../../core/math/color';
 import { RealCurve } from '../../core/curves/curve';
 
-export const DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES = 256;
+export const DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES = 128;
+export const PARTICLE_COMPUTE_SCALAR_LUT_REL_TOL = 0.002;
+export const PARTICLE_COMPUTE_SCALAR_LUT_ABS_TOL = 1e-5;
+export const PARTICLE_COMPUTE_COLOR_LUT_BYTE_TOL = 1;
 export const PARTICLE_COMPUTE_MODULE_HEADER_FLOATS = 128;
 
 export const ComputeScalarOffset = {
     LOW: 0,
     HIGH: 1,
     COUNT: 2,
-    MODE_OR_MULTIPLIER: 3,
-    WORDS: 4,
+    WORDS: 3,
 } as const;
 
 export const ComputeColorOffset = {
     MODE: 0,
     FIRST: 1,
     SECOND: 2,
-    RESERVED: 3,
+    LUT_COUNT: 3,
     WORDS: 4,
+} as const;
+
+export const ComputeColorLutOffset = {
+    RG: 0,
+    BA: 1,
+    WORDS: 2,
 } as const;
 
 export const ComputeGradientOffset = {
@@ -28,45 +38,17 @@ export const ComputeGradientOffset = {
     COLOR_COUNT: 1,
     ALPHAS: 2,
     ALPHA_COUNT: 3,
-    MODE: 4,
-    WORDS: 5,
-} as const;
-
-export const ComputeGradientKeyOffset = {
-    TIME: 0,
-    VALUE: 1,
-    ALPHA_WORDS: 2,
-    COLOR_WORDS: 4,
-} as const;
-
-export const ComputeSplineOffset = {
-    KEYS: 0,
-    COUNT: 1,
-    PRE_EXTRAPOLATION: 2,
-    POST_EXTRAPOLATION: 3,
     WORDS: 4,
 } as const;
 
-export const ComputeKeyOffset = {
-    TIME: 0,
-    VALUE: 1,
-    INTERPOLATION: 2,
-    EASING: 3,
-    LEFT_TANGENT: 4,
-    RIGHT_TANGENT: 5,
-    LEFT_WEIGHT: 6,
-    RIGHT_WEIGHT: 7,
-    WEIGHT_MODE: 8,
-    WORDS: 9,
+export const ComputeGradientKeyOffset = {
+    ALPHA_WORDS: 1,
+    COLOR_WORDS: 3,
 } as const;
 
-export const PACKED_SCALAR_CURVE_COUNT_OFFSET = ComputeScalarOffset.COUNT;
-
-const evaluateRange = CurveRange.prototype.evaluate;
-const evaluateSpline = RealCurve.prototype.evaluate;
-
-function isStandardSpline (curve: RealCurve): boolean {
-    return curve instanceof RealCurve && curve.evaluate === evaluateSpline;
+export interface ParticleComputeCurvePackOptions {
+    readonly samples?: number;
+    readonly optimizeLut?: boolean;
 }
 
 export interface ComputeScalarCurve {
@@ -99,6 +81,14 @@ export interface ComputeColorRange {
 
 export type ComputeScalar = ComputeScalarCurve | number;
 
+const evaluateRange = CurveRange.prototype.evaluate;
+const evaluateSpline = RealCurve.prototype.evaluate;
+const clampedByte = new Uint8ClampedArray(1);
+
+function isStandardSpline (curve: RealCurve): boolean {
+    return curve instanceof RealCurve && curve.evaluate === evaluateSpline;
+}
+
 function finite (value: number): number {
     if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value))) {
         throw new RangeError('Particle module data must be finite f32');
@@ -106,20 +96,50 @@ function finite (value: number): number {
     return value;
 }
 
+export function quantizeComputeByte (value: number): number {
+    clampedByte[0] = value;
+    return clampedByte[0];
+}
+
+function scalarTolerance (values: readonly number[]): number {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const value of values) {
+        if (value < min) min = value;
+        if (value > max) max = value;
+    }
+    return min === max ? 0 : Math.max(PARTICLE_COMPUTE_SCALAR_LUT_ABS_TOL, (max - min) * PARTICLE_COMPUTE_SCALAR_LUT_REL_TOL);
+}
+
+function sampleLut (table: readonly number[], t: number): number {
+    if (table.length <= 1) return table[0];
+
+    const at = t * (table.length - 1);
+    const lo = Math.floor(at);
+    const hi = Math.ceil(at);
+    return table[lo] + (table[hi] - table[lo]) * (at - lo);
+}
+
 /** Build-time parameter compilation, never a per-particle simulation or upload. */
 export class ParticleComputeCurvePacker {
     public readonly values: number[];
     public readonly samples: number;
 
+    private readonly _optimize: boolean;
+
     public constructor (
         headerFloats = PARTICLE_COMPUTE_MODULE_HEADER_FLOATS,
-        samples = DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES,
+        options: number | ParticleComputeCurvePackOptions = {},
     ) {
+        const settings = typeof options === 'number' ? { samples: options } : options;
+        const samples = settings.samples ?? DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES;
         if (!Number.isInteger(samples) || samples < 2 || samples > 4096) {
             throw new RangeError('Curve samples must be in [2, 4096]');
         }
+
         this.values = new Array(headerFloats).fill(0);
         this.samples = samples;
+        this._optimize = settings.optimizeLut ?? true;
     }
 
     public append (values: readonly number[]): number {
@@ -130,6 +150,38 @@ export class ParticleComputeCurvePacker {
         return offset;
     }
 
+    // Bake at configured resolution and compress to the smallest power-of-two table within tolerance (UE-style OptimizeLUT).
+    private bake (evaluate: (time: number) => number[], isColor: boolean): number[][] {
+        const n = this.samples;
+        const fullRows = Array.from({ length: n }, (_, i) => evaluate(i / (n - 1)));
+        const full = fullRows[0].map((_, c) => fullRows.map((row) => row[c]));
+        if (!this._optimize) {
+            return full;
+        }
+
+        const tolerances = full.map((channel) => (isColor ? PARTICLE_COMPUTE_COLOR_LUT_BYTE_TOL : scalarTolerance(channel)));
+        for (let m = 1; m < n; m *= 2) {
+            const rows = Array.from({ length: m }, (_, i) => evaluate(m === 1 ? 0 : i / (m - 1)));
+            const candidate = rows[0].map((_, c) => rows.map((row) => row[c]));
+            let ok = true;
+            for (let i = 0; i < n && ok; ++i) {
+                const t = i / (n - 1);
+                for (let c = 0; c < candidate.length; ++c) {
+                    const sample = sampleLut(candidate[c], t);
+                    const value = isColor ? quantizeComputeByte(sample) : sample;
+                    if (Math.abs(value - full[c][i]) > tolerances[c]) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                return candidate;
+            }
+        }
+        return full;
+    }
+
     public scalar (curve: ComputeScalar | null | undefined, fallback = 0): number {
         const Mode = CurveRange.Mode;
         const source = curve ?? fallback;
@@ -138,68 +190,56 @@ export class ParticleComputeCurvePacker {
         if (source instanceof CurveRange && source.evaluate === evaluateRange
             && ((mode === Mode.Curve && isStandardSpline(source.spline))
                 || (mode === Mode.TwoCurves && isStandardSpline(source.splineMin) && isStandardSpline(source.splineMax)))) {
-            const low = this.spline(mode === Mode.Curve ? source.spline : source.splineMin);
-            const high = mode === Mode.Curve ? low : this.spline(source.splineMax);
-            // Negative count distinguishes keyframes from the legacy sampled evaluator ABI.
-            return this.scalarDescriptor(low, high, -1, source.multiplier);
+            const curves = mode === Mode.Curve ? [source.spline] : [source.splineMin, source.splineMax];
+            const evaluate = (t: number): number[] => curves.map((spline) => Math.fround(finite(spline.evaluate(t) * source.multiplier)));
+            const tables = this._optimize && curves.every((spline) => spline.keyFramesCount <= 1)
+                ? evaluate(0).map((v) => [v])
+                : this.bake(evaluate, false);
+            return this.scalarTables(tables);
         }
 
         const evaluate = (t: number, random: number): number => finite(
             typeof source === 'number' ? source : source.evaluate(t, random),
         );
-        // Opaque JS evaluators have no transferable keyframe representation.
         const count = mode === Mode.Constant || mode === Mode.TwoConstants ? 1 : this.samples;
         const low: number[] = [];
         const high: number[] = [];
         for (let i = 0; i < count; ++i) {
             const time = count === 1 ? 0 : i / (count - 1);
             low.push(evaluate(time, 0));
-            high.push(evaluate(time, 1));
+            if (mode === Mode.TwoCurves || mode === Mode.TwoConstants) {
+                high.push(evaluate(time, 1));
+            }
         }
 
-        const minOffset = this.append(low);
-        const maxOffset = mode === Mode.TwoCurves || mode === Mode.TwoConstants ? this.append(high) : minOffset;
-        return this.scalarDescriptor(minOffset, maxOffset, count, mode);
+        const tables = high.length ? [low, high] : [low];
+        if (this._optimize && count > 1) {
+            const tolerances = tables.map(scalarTolerance);
+            // A 128-point grid has 127 intervals (prime), so only its endpoints form a smaller uniform subset.
+            const maxCandidate = count === 128 ? 2 : count - 1;
+            for (let n = 1; n <= maxCandidate; n *= 2) {
+                if (n > 1 && (count - 1) % (n - 1) !== 0) {
+                    continue;
+                }
+                const subsets = tables.map((table) => Array.from({ length: n }, (_, i) => table[n === 1 ? 0 : i * (count - 1) / (n - 1)]));
+                if (tables.every((table, c) => table.every((v, i) => Math.abs(sampleLut(subsets[c], i / (count - 1)) - v) <= tolerances[c]))) {
+                    return this.scalarTables(subsets);
+                }
+            }
+        }
+        return this.scalarTables(tables);
     }
 
-    private scalarDescriptor (low: number, high: number, count: number, modeOrMultiplier: number): number {
+    private scalarTables (tables: number[][]): number {
+        const [low, high] = tables;
+        const a = this.append(low);
+        const b = high && high.some((v, i) => v !== low[i]) ? this.append(high) : a;
+
         const offsets = ComputeScalarOffset;
         const descriptor = new Array<number>(offsets.WORDS);
-        descriptor[offsets.LOW] = low;
-        descriptor[offsets.HIGH] = high;
-        descriptor[offsets.COUNT] = count;
-        descriptor[offsets.MODE_OR_MULTIPLIER] = modeOrMultiplier;
-        return this.append(descriptor);
-    }
-
-    private spline (curve: RealCurve): number {
-        const keys: number[] = [];
-        let previous = -Infinity;
-        for (let i = 0; i < curve.keyFramesCount; ++i) {
-            const time = Math.fround(finite(curve.getKeyframeTime(i)));
-            if (time <= previous) {
-                throw new RangeError('Particle curve key times must remain strictly increasing in f32');
-            }
-            previous = time;
-            const key = curve.getKeyframeValue(i);
-            const base = i * ComputeKeyOffset.WORDS;
-            keys[base + ComputeKeyOffset.TIME] = time;
-            keys[base + ComputeKeyOffset.VALUE] = key.value;
-            keys[base + ComputeKeyOffset.INTERPOLATION] = key.interpolationMode;
-            keys[base + ComputeKeyOffset.EASING] = key.easingMethod;
-            keys[base + ComputeKeyOffset.LEFT_TANGENT] = key.leftTangent;
-            keys[base + ComputeKeyOffset.RIGHT_TANGENT] = key.rightTangent;
-            keys[base + ComputeKeyOffset.LEFT_WEIGHT] = key.leftTangentWeight;
-            keys[base + ComputeKeyOffset.RIGHT_WEIGHT] = key.rightTangentWeight;
-            keys[base + ComputeKeyOffset.WEIGHT_MODE] = key.tangentWeightMode;
-        }
-
-        const offsets = ComputeSplineOffset;
-        const descriptor = new Array<number>(offsets.WORDS);
-        descriptor[offsets.KEYS] = this.append(keys);
-        descriptor[offsets.COUNT] = curve.keyFramesCount;
-        descriptor[offsets.PRE_EXTRAPOLATION] = curve.preExtrapolation;
-        descriptor[offsets.POST_EXTRAPOLATION] = curve.postExtrapolation;
+        descriptor[offsets.LOW] = a;
+        descriptor[offsets.HIGH] = b;
+        descriptor[offsets.COUNT] = low.length;
         return this.append(descriptor);
     }
 
@@ -207,10 +247,10 @@ export class ParticleComputeCurvePacker {
         const colors: number[] = [];
         const alphas: number[] = [];
         for (const key of gradient.colorKeys) {
-            colors.push(key.time, key.color.r / 255, key.color.g / 255, key.color.b / 255);
+            colors.push(key.color.r / 255, key.color.g / 255, key.color.b / 255);
         }
         for (const key of gradient.alphaKeys) {
-            alphas.push(key.time, key.alpha / 255);
+            alphas.push(key.alpha / 255);
         }
 
         const offsets = ComputeGradientOffset;
@@ -219,39 +259,85 @@ export class ParticleComputeCurvePacker {
         descriptor[offsets.COLOR_COUNT] = gradient.colorKeys.length;
         descriptor[offsets.ALPHAS] = this.append(alphas);
         descriptor[offsets.ALPHA_COUNT] = gradient.alphaKeys.length;
-        descriptor[offsets.MODE] = gradient.mode;
         return this.append(descriptor);
     }
 
     public color (range?: ComputeColorRange | null): number {
         const Mode = GradientRange.Mode;
         const rgba = (color: ComputeColor): number[] => [color.r / 255, color.g / 255, color.b / 255, color.a / 255];
+        let mode = Mode.Color;
         let first: number;
         let second = 0;
-        if (!range) {
-            first = this.append([1, 1, 1, 1]);
-        } else if (range.mode === Mode.Color) {
-            first = this.append(rgba(range.color));
-        } else if (range.mode === Mode.TwoColors) {
+        let count = 0;
+        if (range?.mode === Mode.TwoColors) {
+            mode = range.mode;
             first = this.append(rgba(range.colorMin));
             second = this.append(rgba(range.colorMax));
-        } else if (range.mode === Mode.TwoGradients) {
-            first = this.gradient(range.gradientMin);
-            second = this.gradient(range.gradientMax);
-        } else {
-            if (range.mode === Mode.RandomColor && (!range.gradient.colorKeys.length || !range.gradient.alphaKeys.length)) {
+        } else if (range?.mode === Mode.Gradient || range?.mode === Mode.TwoGradients) {
+            mode = range.mode;
+            const gradients = range.mode === Mode.Gradient ? [range.gradient] : [range.gradientMin, range.gradientMax];
+            const channels = this.bakeGradients(gradients);
+            count = channels[0].length;
+            first = this.appendColorLut(channels, 0);
+            if (gradients.length === 2) {
+                second = this.appendColorLut(channels, 4);
+            }
+        } else if (range?.mode === Mode.RandomColor) {
+            mode = range.mode;
+            if (!range.gradient.colorKeys.length || !range.gradient.alphaKeys.length) {
                 throw new RangeError('RandomColor needs both color and alpha keys');
             }
             first = this.gradient(range.gradient);
+        } else {
+            first = this.append(range ? rgba(range.color) : [1, 1, 1, 1]);
         }
 
         const offsets = ComputeColorOffset;
         const descriptor = new Array<number>(offsets.WORDS);
-        descriptor[offsets.MODE] = range ? range.mode : Mode.Color;
+        descriptor[offsets.MODE] = mode;
         descriptor[offsets.FIRST] = first;
         descriptor[offsets.SECOND] = second;
-        descriptor[offsets.RESERVED] = 0;
+        descriptor[offsets.LUT_COUNT] = count;
         return this.append(descriptor);
+    }
+
+    private bakeGradients (gradients: ComputeGradient[]): number[][] {
+        const evaluators = gradients.map(({ colorKeys, alphaKeys, mode }) => {
+            for (const { time, color } of colorKeys) {
+                finite(time);
+                finite(color.r);
+                finite(color.g);
+                finite(color.b);
+            }
+            for (const { time, alpha } of alphaKeys) {
+                finite(time);
+                finite(alpha);
+            }
+
+            // Use the engine evaluator for both deserialized gradients and structural inputs.
+            return Object.assign(new Gradient(), { colorKeys, alphaKeys, mode });
+        });
+        const scratch = new Color();
+        const evaluate = (t: number): number[] => {
+            const channels: number[] = [];
+            for (const gradient of evaluators) {
+                gradient.evaluateFast(scratch, t);
+                channels.push(scratch.r, scratch.g, scratch.b, scratch.a);
+            }
+            return channels;
+        };
+        if (this._optimize && gradients.every((g) => g.colorKeys.length <= 1 && g.alphaKeys.length <= 1)) {
+            return evaluate(0).map((value) => [value]);
+        }
+        return this.bake(evaluate, true);
+    }
+
+    private appendColorLut (channels: number[][], base: number): number {
+        const offset = this.values.length;
+        for (let i = 0; i < channels[base].length; ++i) {
+            this.values.push(channels[base][i] | (channels[base + 1][i] << 8), channels[base + 2][i] | (channels[base + 3][i] << 8));
+        }
+        return offset;
     }
 
     public finish (): Float32Array {

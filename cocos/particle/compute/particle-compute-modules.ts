@@ -1,10 +1,9 @@
 /* Copyright (c) 2026 Xiamen Yaji Software Co., Ltd. */
 
-import GradientRange from '../animator/gradient-range';
 import { ParticleRenderMode } from '../enum';
 import type { ParticleSystem } from '../particle-system';
 import {
-    ComputeColorOffset, ComputeScalar, DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES, PACKED_SCALAR_CURVE_COUNT_OFFSET,
+    ComputeScalar, ParticleComputeCurvePackOptions,
     PARTICLE_COMPUTE_MODULE_HEADER_FLOATS, ParticleComputeCurvePacker,
 } from './particle-compute-curves';
 
@@ -63,17 +62,7 @@ export const ComputeModuleOffset = {
     NOISE_OCTAVES: 52,
     NOISE_MULTIPLIER: 53,
     NOISE_SCALE: 54,
-    SCALAR_END: 55,
     NOISE_PERM: 56,
-    SHADER_FEATURES: 57,
-} as const;
-
-export const ComputeShaderFeature = {
-    BIRTH_SPLINE: 1,
-    BIRTH_GRADIENT: 2,
-    UPDATE_SPLINE: 4,
-    UPDATE_GRADIENT: 8,
-    NOISE: 16,
 } as const;
 
 export const ComputeModuleFlag = {
@@ -112,9 +101,7 @@ export type ParticleComputeModuleSource = Partial<Pick<ParticleSystem,
 | 'sizeOvertimeModule' | 'colorOverLifetimeModule' | 'forceOvertimeModule' | 'velocityOvertimeModule'
 | 'limitVelocityOvertimeModule' | 'rotationOvertimeModule' | 'textureAnimationModule' | 'noiseModule'>>;
 
-export interface ParticleComputeModuleOptions {
-    /** Sample budget for opaque/custom JS evaluators only; standard RealCurves retain keys. */
-    readonly samples?: number;
+export interface ParticleComputeModuleOptions extends ParticleComputeCurvePackOptions {
     readonly renderMode?: number;
 }
 
@@ -136,13 +123,9 @@ export function compileParticleComputeModules (
     source: ParticleComputeModuleSource = {},
     options: ParticleComputeModuleOptions = {},
 ): CompiledParticleComputeModules {
-    const packer = new ParticleComputeCurvePacker(
-        PARTICLE_COMPUTE_MODULE_HEADER_FLOATS,
-        options.samples ?? DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES,
-    );
+    const packer = new ParticleComputeCurvePacker(PARTICLE_COMPUTE_MODULE_HEADER_FLOATS, options);
     const moduleData = packer.values;
     const offsets = ComputeModuleOffset;
-    moduleData[offsets.SCALAR_END] = offsets.START_LIFE + 1;
 
     const scalar = (offset: number, curve: ComputeScalar | null | undefined, fallback = 0): void => {
         moduleData[offset] = packer.scalar(curve, fallback);
@@ -188,7 +171,6 @@ export function compileParticleComputeModules (
         throw new RangeError('Enabled texture animation requires positive integer tile counts');
     }
 
-    // from offset 0 to SCALAR_END, all values are either scalars or pointers into the same float buffer
     moduleData[offsets.FLAGS] = flags;
     moduleData[offsets.RENDER_MODE] = options.renderMode ?? ParticleRenderMode.Billboard;
     moduleData[offsets.SIZE_AXES] = size?.separateAxes ? 1 : 0;
@@ -206,10 +188,10 @@ export function compileParticleComputeModules (
 
     scalar(offsets.GRAVITY, source.gravityModifier, 1);
     moduleData[offsets.START_COLOR] = packer.color(source.startColor);
-    scalar(offsets.SIZE, size?.size, 1);
-    scalar(offsets.SIZE_X, size?.x, 1);
-    scalar(offsets.SIZE_Y, size?.y, 1);
-    scalar(offsets.SIZE_Z, size?.z, 1);
+    scalar(offsets.SIZE, size?.separateAxes ? undefined : size?.size, 1);
+    scalar(offsets.SIZE_X, size?.separateAxes ? size.x : undefined, 1);
+    scalar(offsets.SIZE_Y, size?.separateAxes ? size.y : undefined, 1);
+    scalar(offsets.SIZE_Z, size?.separateAxes ? size.z : undefined, 1);
     moduleData[offsets.COLOR] = packer.color(color?.color);
     scalar(offsets.FORCE_X, force?.x);
     scalar(offsets.FORCE_Y, force?.y);
@@ -218,20 +200,20 @@ export function compileParticleComputeModules (
     scalar(offsets.VELOCITY_Y, velocity?.y);
     scalar(offsets.VELOCITY_Z, velocity?.z);
     scalar(offsets.SPEED, velocity?.speedModifier, 1);
-    scalar(offsets.LIMIT, limit?.limit);
-    scalar(offsets.LIMIT_X, limit?.limitX);
-    scalar(offsets.LIMIT_Y, limit?.limitY);
-    scalar(offsets.LIMIT_Z, limit?.limitZ);
-    scalar(offsets.ROTATION_X, rotation?.x);
-    scalar(offsets.ROTATION_Y, rotation?.y);
+    scalar(offsets.LIMIT, limit?.separateAxes ? undefined : limit?.limit);
+    scalar(offsets.LIMIT_X, limit?.separateAxes ? limit.limitX : undefined);
+    scalar(offsets.LIMIT_Y, limit?.separateAxes ? limit.limitY : undefined);
+    scalar(offsets.LIMIT_Z, limit?.separateAxes ? limit.limitZ : undefined);
+    scalar(offsets.ROTATION_X, rotation?.separateAxes ? rotation.x : undefined);
+    scalar(offsets.ROTATION_Y, rotation?.separateAxes ? rotation.y : undefined);
     scalar(offsets.ROTATION_Z, rotation?.z);
     scalar(offsets.START_FRAME, texture?.startFrame);
     scalar(offsets.FRAME, texture?.frameOverTime);
     scalar(offsets.START_SIZE_X, source.startSizeX, 1);
-    scalar(offsets.START_SIZE_Y, source.startSizeY, 1);
-    scalar(offsets.START_SIZE_Z, source.startSizeZ, 1);
-    scalar(offsets.START_ROTATION_X, source.startRotationX);
-    scalar(offsets.START_ROTATION_Y, source.startRotationY);
+    scalar(offsets.START_SIZE_Y, source.startSize3D ? source.startSizeY : undefined, 1);
+    scalar(offsets.START_SIZE_Z, source.startSize3D ? source.startSizeZ : undefined, 1);
+    scalar(offsets.START_ROTATION_X, source.startRotation3D ? source.startRotationX : undefined);
+    scalar(offsets.START_ROTATION_Y, source.startRotation3D ? source.startRotationY : undefined);
     scalar(offsets.START_ROTATION_Z, source.startRotationZ);
     scalar(offsets.START_SPEED, source.startSpeed, 1);
     scalar(offsets.START_LIFE, source.startLifetime, 1);
@@ -256,53 +238,6 @@ export function compileParticleComputeModules (
         moduleData[offsets.NOISE_OCTAVES] = octaves;
         moduleData[offsets.NOISE_PERM] = packer.append(NOISE_PERMUTATION_PAIRS);
     }
-
-    const isSpline = (field: number): boolean => packer.values[moduleData[field] + PACKED_SCALAR_CURVE_COUNT_OFFSET] < 0;
-    const isGradient = (field: number): boolean => {
-        const mode = packer.values[moduleData[field] + ComputeColorOffset.MODE];
-        return mode !== GradientRange.Mode.Color && mode !== GradientRange.Mode.TwoColors;
-    };
-    let features = 0;
-    for (let field = offsets.START_SIZE_X; field <= offsets.START_LIFE; ++field) {
-        if (isSpline(field)) {
-            features |= ComputeShaderFeature.BIRTH_SPLINE;
-            break;
-        }
-    }
-    if (isGradient(offsets.START_COLOR)) {
-        features |= ComputeShaderFeature.BIRTH_GRADIENT;
-    }
-
-    const activeUpdateRanges: Array<readonly [number, number, number]> = [
-        [0, offsets.GRAVITY, offsets.GRAVITY],
-        [ComputeModuleFlag.SIZE, offsets.SIZE, offsets.SIZE_Z],
-        [ComputeModuleFlag.FORCE, offsets.FORCE_X, offsets.FORCE_Z],
-        [ComputeModuleFlag.VELOCITY, offsets.VELOCITY_X, offsets.SPEED],
-        [ComputeModuleFlag.LIMIT, offsets.LIMIT, offsets.LIMIT_Z],
-        [ComputeModuleFlag.ROTATION, offsets.ROTATION_X, offsets.ROTATION_Z],
-        [ComputeModuleFlag.TEXTURE, offsets.START_FRAME, offsets.FRAME],
-    ];
-    for (const [mask, begin, end] of activeUpdateRanges) {
-        if (mask !== 0 && (flags & mask) === 0) {
-            continue;
-        }
-        for (let field = begin; field <= end; ++field) {
-            if (isSpline(field)) {
-                features |= ComputeShaderFeature.UPDATE_SPLINE;
-                break;
-            }
-        }
-        if ((features & ComputeShaderFeature.UPDATE_SPLINE) !== 0) {
-            break;
-        }
-    }
-    if ((flags & ComputeModuleFlag.COLOR) !== 0 && isGradient(offsets.COLOR)) {
-        features |= ComputeShaderFeature.UPDATE_GRADIENT;
-    }
-    if ((flags & ComputeModuleFlag.NOISE) !== 0) {
-        features |= ComputeShaderFeature.NOISE;
-    }
-    moduleData[offsets.SHADER_FEATURES] = features;
 
     const data = packer.finish();
 

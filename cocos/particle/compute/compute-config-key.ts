@@ -2,8 +2,8 @@
 
 import { RealCurve } from '../../core/curves/curve';
 import CurveRange from '../animator/curve-range';
-import { DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES } from './particle-compute-curves';
-import type { ComputeColor, ComputeColorRange, ComputeGradient, ComputeScalar } from './particle-compute-curves';
+import GradientRange from '../animator/gradient-range';
+import type { ComputeColor, ComputeColorRange, ComputeGradient, ComputeScalar, ParticleComputeCurvePackOptions } from './particle-compute-curves';
 import type { ParticleComputeModuleOptions, ParticleComputeModuleSource } from './particle-compute-modules';
 import type { ParticleComputeTrailSource } from './particle-compute-trail';
 
@@ -158,12 +158,22 @@ class ConfigSnapshot {
         }
 
         this.value(range.mode);
-        this._rgba(range.color);
-        this._rgba(range.colorMin);
-        this._rgba(range.colorMax);
-        this._gradient(range.gradient);
-        this._gradient(range.gradientMin);
-        this._gradient(range.gradientMax);
+        switch (range.mode) {
+        case GradientRange.Mode.TwoColors:
+            this._rgba(range.colorMin);
+            this._rgba(range.colorMax);
+            break;
+        case GradientRange.Mode.TwoGradients:
+            this._gradient(range.gradientMin);
+            this._gradient(range.gradientMax);
+            break;
+        case GradientRange.Mode.Gradient:
+        case GradientRange.Mode.RandomColor:
+            this._gradient(range.gradient, range.mode === GradientRange.Mode.RandomColor);
+            break;
+        default:
+            this._rgba(range.color);
+        }
     }
 
     private _rgba (color: ComputeColor): void {
@@ -173,18 +183,26 @@ class ConfigSnapshot {
         this.value(color.a);
     }
 
-    private _gradient (gradient: ComputeGradient): void {
-        this.value(gradient.mode);
+    private _gradient (gradient: ComputeGradient, randomKeys = false): void {
+        if (!randomKeys) {
+            this.value(gradient.mode);
+        }
         this.value(gradient.colorKeys.length);
         this.value(gradient.alphaKeys.length);
         for (let i = 0; i < gradient.colorKeys.length; ++i) {
             const key = gradient.colorKeys[i];
-            this.value(key.time);
-            this._rgba(key.color);
+            if (!randomKeys) {
+                this.value(key.time);
+            }
+            this.value(key.color.r);
+            this.value(key.color.g);
+            this.value(key.color.b);
         }
         for (let i = 0; i < gradient.alphaKeys.length; ++i) {
             const key = gradient.alphaKeys[i];
-            this.value(key.time);
+            if (!randomKeys) {
+                this.value(key.time);
+            }
             this.value(key.alpha);
         }
     }
@@ -205,15 +223,20 @@ export class ParticleComputeModuleConfigTracker extends ConfigSnapshot {
     public check (source: ParticleComputeModuleSource, options: ParticleComputeModuleOptions = defaultOptions): boolean {
         this.begin();
         this.value(options.samples);
+        this.value(options.optimizeLut);
         this.value(options.renderMode);
         this.value(source.startSize3D);
         this.value(source.startRotation3D);
         this.scalar(source.gravityModifier);
         this.scalar(source.startSizeX);
-        this.scalar(source.startSizeY);
-        this.scalar(source.startSizeZ);
-        this.scalar(source.startRotationX);
-        this.scalar(source.startRotationY);
+        if (source.startSize3D) {
+            this.scalar(source.startSizeY);
+            this.scalar(source.startSizeZ);
+        }
+        if (source.startRotation3D) {
+            this.scalar(source.startRotationX);
+            this.scalar(source.startRotationY);
+        }
         this.scalar(source.startRotationZ);
         this.scalar(source.startSpeed);
         this.scalar(source.startLifetime);
@@ -222,10 +245,13 @@ export class ParticleComputeModuleConfigTracker extends ConfigSnapshot {
         const size = source.sizeOvertimeModule;
         if (this._enabled(size)) {
             this.value(size.separateAxes);
-            this.scalar(size.size);
-            this.scalar(size.x);
-            this.scalar(size.y);
-            this.scalar(size.z);
+            if (size.separateAxes) {
+                this.scalar(size.x);
+                this.scalar(size.y);
+                this.scalar(size.z);
+            } else {
+                this.scalar(size.size);
+            }
         }
 
         const color = source.colorOverLifetimeModule;
@@ -255,17 +281,22 @@ export class ParticleComputeModuleConfigTracker extends ConfigSnapshot {
             this.value(limit.space);
             this.value(limit.separateAxes);
             this.value(limit.dampen);
-            this.scalar(limit.limit);
-            this.scalar(limit.limitX);
-            this.scalar(limit.limitY);
-            this.scalar(limit.limitZ);
+            if (limit.separateAxes) {
+                this.scalar(limit.limitX);
+                this.scalar(limit.limitY);
+                this.scalar(limit.limitZ);
+            } else {
+                this.scalar(limit.limit);
+            }
         }
 
         const rotation = source.rotationOvertimeModule;
         if (this._enabled(rotation)) {
             this.value(rotation.separateAxes);
-            this.scalar(rotation.x);
-            this.scalar(rotation.y);
+            if (rotation.separateAxes) {
+                this.scalar(rotation.x);
+                this.scalar(rotation.y);
+            }
             this.scalar(rotation.z);
         }
 
@@ -308,15 +339,15 @@ export class ParticleComputeTrailConfigTracker extends ConfigSnapshot {
         super(64);
     }
 
-    public check (source: ParticleComputeTrailSource, samples = DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES): boolean {
+    public check (source: ParticleComputeTrailSource, options: ParticleComputeCurvePackOptions | number = defaultOptions): boolean {
         this.begin();
-        this.value(samples);
+        this.value(typeof options === 'number' ? options : options.samples);
+        this.value(typeof options === 'number' ? undefined : options.optimizeLut);
         this.value(source.minParticleDistance);
         this.value(source.widthFromParticle);
         this.value(source.colorFromParticle);
         this.value(source.space);
-        // The compiled trail retains the lifetime evaluator.
-        this.scalar(source.lifeTime);
+        // Lifetime is supplied to the frame update independently of the packed trail data.
         this.scalar(source.widthRatio);
         this.color(source.colorOvertime);
         this.color(source.colorOverTrail);
