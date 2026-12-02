@@ -108,7 +108,6 @@ export class ParticleComputeSimulation {
     private _epoch = 0;
     private _activeBound = 0;
     private _totalRequested = 0;
-    private _knownEmpty = true;
     private _destroyed = false;
     private readonly _paramWords: Uint32Array;
     private readonly _paramFloats: Float32Array;
@@ -253,7 +252,6 @@ export class ParticleComputeSimulation {
             next._epoch = this._epoch;
             next._activeBound = this._activeBound;
             next._totalRequested = this._totalRequested;
-            next._knownEmpty = this._knownEmpty;
             return next;
         } catch (error) {
             next.destroy();
@@ -323,7 +321,6 @@ export class ParticleComputeSimulation {
         this._paramFloats[FrameParamWord.SYSTEM_TIME] = systemTime;
         this._paramWords[FrameParamWord.TICK] = this._tick;
         this._paramWords[FrameParamWord.EPOCH] = this._epoch + 1;
-        this._paramWords[FrameParamWord.SEED] = this._seed;
         this._parameters.update(this._paramWords);
         if (batches.length) {
             this._births.update(this._birthWords.buffer, offset * 4);
@@ -337,9 +334,6 @@ export class ParticleComputeSimulation {
             info: this._fullDispatch,
         }]);
         this._ringStep = (this._ringStep + 1) % 3;
-        if (requested > 0) {
-            this._knownEmpty = false;
-        }
         this._activeBound = simBound;
         this._totalRequested += requested;
         this._tick++;
@@ -347,7 +341,7 @@ export class ParticleComputeSimulation {
 
     public async readCount (): Promise<number> {
         this._assertAlive();
-        if (this._knownEmpty) return 0;
+        if (this._activeBound === 0) return 0;
 
         const epoch = this._epoch;
         const requestedAtStart = this._totalRequested;
@@ -357,9 +351,6 @@ export class ParticleComputeSimulation {
         if (!this._destroyed && this._epoch === epoch) {
             const addedAfter = this._totalRequested - requestedAtStart;
             this._activeBound = Math.min(this._activeBound, Math.min(this.capacity, count + addedAfter));
-            if (count === 0 && addedAfter === 0) {
-                this._knownEmpty = true;
-            }
         }
         return count;
     }
@@ -377,7 +368,6 @@ export class ParticleComputeSimulation {
         this._tick = 0;
         this._activeBound = 0;
         this._totalRequested = 0;
-        this._knownEmpty = true;
         this._paramFloats[FrameParamWord.PRESERVE_ARC] = preserveArc ? 1 : 0;
         this._paramFloats[FrameParamWord.INITIAL_TIME] = initialTime;
         this._parameters.update(this._paramWords);

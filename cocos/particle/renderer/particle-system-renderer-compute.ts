@@ -911,7 +911,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     /** Returns the cached GPU count. Continuous emission only refreshes it on an explicit readback. */
     public getParticleCount (): number { return this._lastCount; }
 
-    public hasAliveParticles (): boolean { return this._mayHaveParticles || this._births.length > 0; }
+    public hasAliveParticles (): boolean { return this._mayHaveParticles; }
 
     public getParticleCountInfo (): ParticleCountInfo {
         return {
