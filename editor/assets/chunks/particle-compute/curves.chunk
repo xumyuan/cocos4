@@ -13,9 +13,13 @@ vec4 ccParam4(uint offset) {
     return vec4(ccParam(offset), ccParam(offset + 1u), ccParam(offset + 2u), ccParam(offset + 3u));
 }
 
+const uint RAND_PERIOD = 233280u;
+const float HASH_SCALE = 16777216.0;
+const uint GOLDEN_RATIO = 0x9e3779b9u;
+
 float ccParticlePseudoRandom(uint seed) {
     // Reduce first: CPU seeds + module offsets can exceed the 32-bit product range.
-    return float(((seed % 233280u) * 9301u + 49297u) % 233280u) / 233280.0;
+    return float(((seed % RAND_PERIOD) * 9301u + 49297u) % RAND_PERIOD) / float(RAND_PERIOD);
 }
 
 uint ccParticleHash(uint value) {
@@ -27,11 +31,11 @@ uint ccParticleHash(uint value) {
 }
 
 float ccParticleRandom(uint value) {
-    return float(ccParticleHash(value) >> 8u) / 16777216.0;
+    return float(ccParticleHash(value) >> 8u) / HASH_SCALE;
 }
 
 vec2 ccParticleRandomPair(uint seed) {
-    return vec2(ccParticleRandom(seed), ccParticleRandom(seed ^ 0x9e3779b9u));
+    return vec2(ccParticleRandom(seed), ccParticleRandom(seed ^ GOLDEN_RATIO));
 }
 
 float ccCurve(uint headerOffset, float time, float randomRatio) {

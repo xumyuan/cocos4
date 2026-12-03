@@ -397,8 +397,11 @@ vec3 safeNormalize(vec3 v) {
     return len > 0.0 ? v / len : vec3(0.0);
 }
 
+const float EPSILON = 0.000001;
+const float TRAIL_REVERSE_COS = -0.1736481776669303;
+
 bool nearZero(vec3 v) {
-    return all(lessThanEqual(abs(v), vec3(0.000001)));
+    return all(lessThanEqual(abs(v), vec3(EPSILON)));
 }
 
 uint packColor(vec4 c) {
@@ -418,7 +421,7 @@ float pointWidth(ParticleState p, float age) {
 #endif
 
 uint reverseDirection(vec3 current, TrailPoint previous) {
-    return dot(current, previous.tangentWidth.xyz) < -0.1736481776669303 ? 1u - previous.colorDirection.y : previous.colorDirection.y;
+    return dot(current, previous.tangentWidth.xyz) < TRAIL_REVERSE_COS ? 1u - previous.colorDirection.y : previous.colorDirection.y;
 }
 }%
 
@@ -511,7 +514,7 @@ void main() {
         for (uint j = 0u; j < count; ++j) {
             uint at = pointAt(h, head, j);
             TrailPoint point = points[at];
-            uint key = p.identity.x ^ (point.colorDirection.w * 0x9e3779b9u) ^ uint(tick.w);
+            uint key = p.identity.x ^ (point.colorDirection.w * GOLDEN_RATIO) ^ uint(tick.w);
             vec4 tint = ccColor(PARTICLE_TRAIL_MOD_COLOR_OVERTIME, age, 1.0, ccParticleRandomPair(key));
             if (ccParam(PARTICLE_TRAIL_MOD_COLOR_FROM_PARTICLE) != 0.0) {
                 tint = ccByteColor(p.color * tint);

@@ -1,5 +1,9 @@
 // Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
 
+const float HALF_PI = 1.5707963268;
+const float TWO_PI = 6.28318530718;
+const float EPSILON = 0.000001;
+
 float birthRead(uint base, uint offset) {
     return uintBitsToFloat(birthWords[base + offset]);
 }
@@ -13,8 +17,8 @@ vec4 birthVec4(uint base, uint offset) {
 }
 
 float birthRandom(inout uint seed) {
-    seed = ccParticleHash(seed + 0x9e3779b9u);
-    return float(seed >> 8u) / 16777216.0;
+    seed = ccParticleHash(seed + GOLDEN_RATIO);
+    return float(seed >> 8u) / HASH_SCALE;
 }
 
 vec3 birthNormal(vec3 v) {
@@ -28,8 +32,8 @@ vec3 birthRotate(vec4 q, vec3 v) {
 
 vec3 birthToEuler(vec4 q) {
     float t = q.x * q.y + q.z * q.w;
-    if (t > 0.499999) return vec3(0.0, 2.0 * atan(q.x, q.w), 1.5707963268);
-    if (t < -0.499999) return vec3(0.0, -2.0 * atan(q.x, q.w), -1.5707963268);
+    if (t > 0.499999) return vec3(0.0, 2.0 * atan(q.x, q.w), HALF_PI);
+    if (t < -0.499999) return vec3(0.0, -2.0 * atan(q.x, q.w), -HALF_PI);
 
     return vec3(
         atan(2.0 * q.x * q.w - 2.0 * q.y * q.z, 1.0 - 2.0 * q.x * q.x - 2.0 * q.z * q.z),
@@ -90,13 +94,13 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, uint 
                 } else {
                     dir = birthNormal(vec3(pos.xy * sin(angle), -cos(angle) * radius));
                 }
-                if (emitLocation == PARTICLE_EMIT_FROM_VOLUME && abs(dir.z) > 0.000001) {
+                if (emitLocation == PARTICLE_EMIT_FROM_VOLUME && abs(dir.z) > EPSILON) {
                     pos += dir * (birthRead(birthBase, PARTICLE_BIRTH_LENGTH) * birthRandom(randomState) / -dir.z);
                 }
             }
         } else {
             float z = birthRandom(randomState) * 2.0 - 1.0;
-            float theta = birthRandom(randomState) * 6.28318530718;
+            float theta = birthRandom(randomState) * TWO_PI;
             float r = sqrt(max(0.0, 1.0 - z * z));
             pos = vec3(r * cos(theta), r * sin(theta), z);
             pos *= emitLocation == PARTICLE_EMIT_FROM_SHELL ? radius : mix(radius * (1.0 - thickness), radius, birthRandom(randomState));
@@ -139,7 +143,7 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, uint 
     p.positionLife = vec4(pos, life);
     p.velocityLife = vec4(dir * ccCurve(PARTICLE_MODULE_START_SPEED, time, initialRand), life);
     p.renderVelocity = vec4(p.velocityLife.xyz, 0.0);
-    p.identity = uvec4(uint(birthRandom(randomState) * 233280.0), handle, generation, 0u);
+    p.identity = uvec4(uint(birthRandom(randomState) * float(RAND_PERIOD)), handle, generation, 0u);
     ccInitializeParticleModules(p, time, initialRand);
 
     if (shaped && birthRead(birthBase, PARTICLE_BIRTH_ALIGN_TO_DIRECTION) > 0.5 && dot(dir, dir) > 0.0) {
@@ -165,7 +169,7 @@ float batchAngle(uint snapshot, inout float total, inout float last) {
         uint shape = uint(birthRead(snapshot, PARTICLE_BIRTH_SHAPE_TYPE));
 
         if ((shape == PARTICLE_SHAPE_CIRCLE || shape == PARTICLE_SHAPE_CONE) && mode != PARTICLE_ARC_MODE_RANDOM) {
-            total += 6.28318530718 * birthRead(snapshot, PARTICLE_BIRTH_ARC_SPEED) * (now - last);
+            total += TWO_PI * birthRead(snapshot, PARTICLE_BIRTH_ARC_SPEED) * (now - last);
             angle = total;
 
             float arc = birthRead(snapshot, PARTICLE_BIRTH_ARC);

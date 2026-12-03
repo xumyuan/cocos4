@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
 #include <particle-compute/layout>
 
+const float TRAIL_REVERSE_COS = -0.1736481776669303;
+
 struct TrailDrawPoint {
     vec4 positionAge;
     vec4 tangentWidth;
@@ -49,7 +51,7 @@ void readTrailVertex(uint vertex, out vec3 position, out vec3 tangent, out vec4 
         if (count > 2u && length(tangent) > 0.0) {
             tangent = normalize(tangent);
         }
-        if (dot(tangent, point.tangentWidth.xyz) < -0.1736481776669303) {
+        if (dot(tangent, point.tangentWidth.xyz) < TRAIL_REVERSE_COS) {
             direction = 1u - direction;
         }
         packedTint = trailControl[recordOffset + PARTICLE_TRAIL_META_TIP_COLOR];
