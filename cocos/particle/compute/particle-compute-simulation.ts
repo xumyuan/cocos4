@@ -14,22 +14,14 @@ import {
 import type { Disposable, ParticleComputeBindingLayout } from './particle-compute-effect';
 import { ComputeModuleFlag, ComputeModuleOffset } from './particle-compute-modules';
 
-// Words 2–4 and 6–9 retain their legacy offsets for tooling. The fused simulation leaves them unused.
 export const ComputeSimControlOffset = {
     LIVE_COUNT: 0,
     ACCEPTED: 1,
-    ACTIVE_COUNT: 2,
-    SURVIVOR_COUNT: 3,
-    FREE_COUNT: 4,
-    GROUP_OFFSETS: 5,
-    NEXT_ALIVE_OFFSET: 6,
-    EMITTED_TOTAL: 7,
-    FREE_TOP_BEFORE: 8,
-    FREE_TOP_AFTER: 9,
-    ARC_TOTAL: 10,
-    ARC_LAST_TIME: 11,
-    RING: 12,
-    HEADER_WORDS: 24,
+    GROUP_OFFSETS: 2,
+    ARC_TOTAL: 3,
+    ARC_LAST_TIME: 4,
+    RING: 5,
+    HEADER_WORDS: 17,
 } as const;
 
 const MAX_BATCHES = 1024;
