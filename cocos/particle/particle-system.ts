@@ -870,10 +870,7 @@ export class ParticleSystem extends ModelRenderer {
         // HACK, TODO
         this.renderer.onInit(this);
         if (this._shapeModule) this._shapeModule.onInit(this);
-        if (this._trailModule) {
-            this._trailModule.bindParticleSystem(this);
-        }
-        if (!this.processor.ownsTrail && this._trailModule
+        if (this._trailModule
             && this.renderer.activeSimulationBackend === ParticleSimulationBackend.CPU && this._trailModule.enable) {
             this._trailModule.onInit(this);
         }
@@ -910,9 +907,7 @@ export class ParticleSystem extends ModelRenderer {
         if (this.processor.model) {
             this._models.push(this.processor.model);
         }
-        if (this.processor.ownsTrail && this.processor.getOwnedTrailModel()) {
-            this._models.push(this.processor.getOwnedTrailModel()!);
-        } else if (!this.processor.ownsTrail && this._trailModule && this._trailModule.enable && this._trailModule.getModel()) {
+        if (this._trailModule && this._trailModule.enable && this._trailModule.getModel()) {
             this._models.push(this._trailModule.getModel()!);
         }
         return this._models;
@@ -921,7 +916,7 @@ export class ParticleSystem extends ModelRenderer {
     protected _attachToScene (): void {
         if (!this.processor) return;
         this.processor.attachToScene();
-        if (!this.processor.ownsTrail && this._trailModule && this._trailModule.enable) {
+        if (this._trailModule && this._trailModule.enable) {
             this._trailModule._attachToScene();
         }
     }
@@ -933,7 +928,7 @@ export class ParticleSystem extends ModelRenderer {
     public _detachFromScene (): void {
         if (this.processor) {
             this.processor.detachFromScene();
-            if (!this.processor.ownsTrail && this._trailModule && this._trailModule.enable) {
+            if (this._trailModule && this._trailModule.enable) {
                 this._trailModule._detachFromScene();
             }
         }
@@ -995,7 +990,7 @@ export class ParticleSystem extends ModelRenderer {
             this._prewarmSystem();
         }
 
-        if (!this.processor.ownsTrail && this._trailModule) {
+        if (this._trailModule) {
             this._trailModule.play();
         }
 
@@ -1077,7 +1072,7 @@ export class ParticleSystem extends ModelRenderer {
         if (!this.processor) return;
         if (this.enabledInHierarchy) {
             this.processor.clear();
-            if (!this.processor.ownsTrail && this._trailModule) {
+            if (this._trailModule) {
                 this._trailModule.clear();
             }
         }
@@ -1128,13 +1123,13 @@ export class ParticleSystem extends ModelRenderer {
             this.stop();
             if (this.processor.getModel()?.scene) {
                 this.processor.detachFromScene();
-                if (!this.processor.ownsTrail && this._trailModule && this._trailModule.enable) {
+                if (this._trailModule && this._trailModule.enable) {
                     this._trailModule._detachFromScene();
                 }
             }
             // this._system.remove(this);
             this.processor.onDestroy();
-            if (!this.processor.ownsTrail && this._trailModule) {
+            if (this._trailModule) {
                 this._trailModule.destroy();
             }
         }
@@ -1159,7 +1154,7 @@ export class ParticleSystem extends ModelRenderer {
             this.play();
         }
         this.processor.onEnable();
-        if (!this.processor.ownsTrail && this._trailModule) {
+        if (this._trailModule) {
             this._trailModule.onEnable();
         }
     }
@@ -1180,7 +1175,7 @@ export class ParticleSystem extends ModelRenderer {
         director.off(DirectorEvent.BEFORE_COMMIT, this.beforeRender, this);
         if (this.processor) {
             this.processor.onDisable();
-            if (!this.processor.ownsTrail && this._trailModule) {
+            if (this._trailModule) {
                 this._trailModule.onDisable();
             }
         }
@@ -1307,7 +1302,7 @@ export class ParticleSystem extends ModelRenderer {
                     thisProcessor.detachFromScene();
                     self._isCulled = true;
                 }
-                if (!thisProcessor.ownsTrail && thisTrailModule && thisTrailModule.enable) {
+                if (thisTrailModule && thisTrailModule.enable) {
                     thisTrailModule._detachFromScene();
                 }
                 if (self._cullingMode === ParticleCullingMode.PauseAndCatchup) {
@@ -1354,7 +1349,7 @@ export class ParticleSystem extends ModelRenderer {
                     if (!thisProcessor.getModel()?.scene) {
                         thisProcessor.attachToScene();
                     }
-                    if (!thisProcessor.ownsTrail && thisTrailModule && thisTrailModule.enable) {
+                    if (thisTrailModule && thisTrailModule.enable) {
                         if (!thisTrailModule.getModel()?.scene) {
                             thisTrailModule._attachToScene();
                         }
@@ -1364,7 +1359,7 @@ export class ParticleSystem extends ModelRenderer {
             }
         }
 
-        if (!thisProcessor.ownsTrail && self.renderer.activeSimulationBackend === ParticleSimulationBackend.CPU
+        if (self.renderer.activeSimulationBackend === ParticleSimulationBackend.CPU
             && thisTrailModule && thisTrailModule.enable) {
             if (!thisTrailModule.inited) {
                 thisTrailModule.clear();
@@ -1385,7 +1380,7 @@ export class ParticleSystem extends ModelRenderer {
         if (!thisProcessor.hasAliveParticles()) {
             if (thisProcessor.getModel()?.scene) {
                 thisProcessor.detachFromScene();
-                if (!thisProcessor.ownsTrail && thisTrailModule && thisTrailModule.enable) {
+                if (thisTrailModule && thisTrailModule.enable) {
                     thisTrailModule._detachFromScene();
                 }
                 self._needAttach = false;
@@ -1400,7 +1395,7 @@ export class ParticleSystem extends ModelRenderer {
         thisProcessor.updateRenderData();
         thisProcessor.beforeRender();
         // update trail
-        if (self._isPlaying && !thisProcessor.ownsTrail && thisTrailModule && thisTrailModule.enable) {
+        if (self._isPlaying && thisTrailModule && thisTrailModule.enable) {
             thisTrailModule.updateRenderData();
             thisTrailModule.beforeRender();
         }
@@ -1410,10 +1405,6 @@ export class ParticleSystem extends ModelRenderer {
         if (!this.processor) return;
         if (this.processor.model) {
             this.processor.model.visFlags = val;
-        }
-        const trailModel = this.processor.getOwnedTrailModel();
-        if (trailModel) {
-            trailModel.visFlags = val;
         }
     }
 

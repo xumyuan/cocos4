@@ -41,9 +41,7 @@ export class WebGPUInputAssembler extends InputAssembler {
         if (info.gpuIndirect && !info.indirectBuffer) {
             throw new Error('GPU indirect input assemblers require an indirectBuffer.');
         }
-        // Procedural shaders can derive all vertices from vertex/instance IDs
-        // and storage buffers. They need a valid IA even with no vertex streams.
-        if (info.vertexBuffers.length === 0 && info.attributes.length !== 0) {
+        if (info.vertexBuffers.length === 0) {
             errorID(16331);
             return;
         }
@@ -58,7 +56,7 @@ export class WebGPUInputAssembler extends InputAssembler {
             this.drawInfo.firstIndex = 0;
         } else {
             const vertBuff = this._vertexBuffers[0];
-            this.drawInfo.vertexCount = vertBuff ? vertBuff.size / vertBuff.stride : 0;
+            this.drawInfo.vertexCount = vertBuff.size / vertBuff.stride;
             this.drawInfo.firstVertex = 0;
             this.drawInfo.vertexOffset = 0;
         }

@@ -11,30 +11,12 @@ CCEffect %{
     - compute: simulation-step
       pass: particle-compute-simulation
       phase: step
-    - compute: trail-clear
-      pass: particle-compute-trail
-      phase: clear
-    - compute: trail-update-history
-      pass: particle-compute-trail
-      phase: update-history
-    - compute: trail-scan-counts
-      pass: particle-compute-trail
-      phase: scan-counts
-    - compute: trail-scan-sums
-      pass: particle-compute-trail
-      phase: scan-sums
-    - compute: trail-emit-geometry
-      pass: particle-compute-trail
-      phase: emit-geometry
     - compute: render-prepare
       pass: particle-compute-render
       phase: prepare
     - compute: resize-simulation
       pass: particle-compute-resize
       phase: simulation
-    - compute: resize-trail
-      pass: particle-compute-resize
-      phase: trail
 }%
 
 CCProgram compute-common %{
@@ -133,7 +115,6 @@ void main() {
     uint h = ccParticleInvocationIndex();
     if (h >= counts.x) return;
 
-    states[h].identity.z = 0u;
     if (timeInfo.z < 0.5) {
         states[h].startSize.w = 0.0;
     }
@@ -232,7 +213,7 @@ void main() {
             float angle = batchAngle(snapshot, total, last);
             if (begin <= spawnIndex && spawnIndex < end && spawnIndex < accepted) {
                 uint key = ccParticleHash((emitted + spawnIndex + floatBitsToUint(float(simMeta.y))) ^ (simMeta.z & 0xbfffffffu));
-                p = ccSpawnParticle(snapshot, key, h, states[h].identity.z + 1u, angle);
+                p = ccSpawnParticle(snapshot, key, h, angle);
                 if ((uint(ccParam(PARTICLE_MODULE_FLAGS)) & PARTICLE_MODULE_FLAG_TEXTURE) == 0u) {
                     p.startSize.w = states[h].startSize.w;
                 }
@@ -282,7 +263,6 @@ void main() {
             }
         } else {
             alive = false;
-            states[h].identity.z = p.identity.z;
             states[h].startSize.w = p.startSize.w;
         }
     }
@@ -320,441 +300,6 @@ void main() {
     barrier();
     if (alive && outputInfo.x != 0u) {
         writeInstance(groupBase + prefix, p, outputInfo.x, outputInfo.y != 0u);
-    }
-}
-}%
-
-CCProgram trail-common %{
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-#include <compute-common>
-#include <particle-compute/layout>
-
-struct TrailPoint {
-    vec4 positionAge;
-    vec4 tangentWidth;
-    uvec4 colorDirection;
-};
-
-#pragma rate TrailParams pass
-layout(std140) uniform TrailParams {
-    uvec4 limits;
-    vec4 tick;
-    mat4 world;
-};
-
-#pragma rate SimulationState pass
-layout(std430) readonly buffer SimulationState {
-    ParticleState particles[];
-};
-
-#pragma rate SimulationCounters pass
-layout(std430) readonly buffer SimulationCounters {
-    uint counters[];
-};
-
-#pragma rate TrailControl pass
-layout(std430) buffer TrailControl {
-    uint control[];
-};
-
-#pragma rate TrailHistory pass
-layout(std430) buffer TrailHistory {
-    TrailPoint points[];
-};
-
-#pragma rate TrailModules pass
-layout(std430) readonly buffer TrailModules {
-    float moduleData[];
-};
-
-#pragma rate TrailIndices pass
-layout(std430) buffer TrailIndices {
-    uint indices[];
-};
-
-float ccModuleData(uint i) {
-    return moduleData[i];
-}
-
-#ifdef CC_TRAIL_USE_CURVES
-#include <particle-compute/curves>
-#endif
-
-uint metaBase(uint handle) {
-    return PARTICLE_TRAIL_CTRL_HEADER_WORDS + limits.z + handle * PARTICLE_TRAIL_META_WORDS;
-}
-
-uint pointAt(uint handle, uint head, uint j) {
-    return handle * limits.y + (head + j) % limits.y;
-}
-
-vec3 trailPosition(ParticleState p) {
-    return limits.w != 0u ? (world * vec4(p.positionLife.xyz, 1.0)).xyz : p.positionLife.xyz;
-}
-
-vec3 safeNormalize(vec3 v) {
-    float len = length(v);
-    return len > 0.0 ? v / len : vec3(0.0);
-}
-
-const float EPSILON = 0.000001;
-const float TRAIL_REVERSE_COS = -0.1736481776669303;
-
-bool nearZero(vec3 v) {
-    return all(lessThanEqual(abs(v), vec3(EPSILON)));
-}
-
-uint packColor(vec4 c) {
-    uvec4 bytes = uvec4(roundEven(clamp(c, 0.0, 1.0) * 255.0));
-    return bytes.x | (bytes.y << 8u) | (bytes.z << 16u) | (bytes.w << 24u);
-}
-
-vec4 unpackColor(uint c) {
-    return vec4(c & 255u, (c >> 8u) & 255u, (c >> 16u) & 255u, (c >> 24u) & 255u) / 255.0;
-}
-
-#ifdef CC_TRAIL_USE_CURVES
-float pointWidth(ParticleState p, float age) {
-    float normalized = tick.y > 0.0 ? age / tick.y : (age == 0.0 ? 0.0 : 1.0);
-    return ccCurve(PARTICLE_TRAIL_MOD_WIDTH, normalized, 1.0) * (ccParam(PARTICLE_TRAIL_MOD_WIDTH_FROM_PARTICLE) != 0.0 ? p.size.x : 1.0);
-}
-#endif
-
-uint reverseDirection(vec3 current, TrailPoint previous) {
-    return dot(current, previous.tangentWidth.xyz) < TRAIL_REVERSE_COS ? 1u - previous.colorDirection.y : previous.colorDirection.y;
-}
-}%
-
-CCProgram trail-clear %{
-precision highp float;
-#pragma define-meta CC_PARTICLE_KEEP_TRAIL_DELAY
-#include <trail-common>
-
-void main() {
-    uint h = ccParticleInvocationIndex();
-    if (h >= limits.x) return;
-
-    uint m = metaBase(h);
-    uint generation = control[m + PARTICLE_TRAIL_META_GENERATION];
-    uint phase = control[m + PARTICLE_TRAIL_META_PHASE];
-
-    for (uint j = 0u; j < PARTICLE_TRAIL_META_WORDS; ++j) {
-        control[m + j] = 0u;
-    }
-
-#if CC_PARTICLE_KEEP_TRAIL_DELAY
-    // Disabling the trail clears its Map, not Particle.lastLoop/trailDelay.
-    control[m + PARTICLE_TRAIL_META_GENERATION] = generation;
-    control[m + PARTICLE_TRAIL_META_PHASE] = min(phase, 3u);
-#endif
-
-    if (h < limits.z) {
-        control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + h] = 0u;
-    }
-
-    if (h == 0u) {
-        for (uint j = 0u; j < PARTICLE_TRAIL_CTRL_HEADER_WORDS; ++j) {
-            control[j] = 0u;
-        }
-        control[PARTICLE_TRAIL_CTRL_INSTANCE_COUNT] = 1u;
-    }
-}
-}%
-
-CCProgram trail-update-history %{
-precision highp float;
-#define CC_TRAIL_USE_CURVES 1
-#include <trail-common>
-
-void main() {
-    uint h = ccParticleInvocationIndex();
-    if (h >= limits.x) return;
-
-    bool singleGroup = limits.z == 1u;
-    uint m = metaBase(h);
-    bool alive = (counters[PARTICLE_SIM_CTRL_HEADER_WORDS + h / 32u] & (1u << (h % 32u))) != 0u;
-    control[m + PARTICLE_TRAIL_META_INDEX_COUNT] = 0u;
-    if (singleGroup) {
-        // The following scan consumes this temporary overflow flag before writing the index prefix.
-        control[m + PARTICLE_TRAIL_META_INDEX_PREFIX] = 0u;
-    }
-    if (!alive) {
-        // CPU removeParticle immediately releases history when the particle dies.
-        control[m + PARTICLE_TRAIL_META_PHASE] = 0u;
-        control[m + PARTICLE_TRAIL_META_HEAD] = 0u;
-        control[m + PARTICLE_TRAIL_META_COUNT] = 0u;
-        return;
-    }
-
-    ParticleState p = particles[h];
-    if (control[m + PARTICLE_TRAIL_META_GENERATION] != p.identity.z) {
-        control[m + PARTICLE_TRAIL_META_GENERATION] = p.identity.z;
-        control[m + PARTICLE_TRAIL_META_PHASE] = 0u;
-        control[m + PARTICLE_TRAIL_META_HEAD] = 0u;
-        control[m + PARTICLE_TRAIL_META_COUNT] = 0u;
-    }
-
-    uint phase = control[m + PARTICLE_TRAIL_META_PHASE];
-    // CPU loopCount/lastLoop/trailDelay: three returns, then allocation also returns.
-    if (phase < 4u) {
-        control[m + PARTICLE_TRAIL_META_PHASE] = phase + 1u;
-        return;
-    }
-
-    uint head = control[m + PARTICLE_TRAIL_META_HEAD];
-    uint count = control[m + PARTICLE_TRAIL_META_COUNT];
-    vec3 position = trailPosition(p);
-    bool appendPoint = true;
-
-    if (count > 0u) {
-        vec3 lastPosition = points[pointAt(h, head, count - 1u)].positionAge.xyz;
-        float age = p.velocityLife.w != 0.0 ? 1.0 - p.positionLife.w / p.velocityLife.w : 0.0;
-        uint expired = 0u;
-
-        for (uint j = 0u; j < count; ++j) {
-            uint at = pointAt(h, head, j);
-            TrailPoint point = points[at];
-            uint key = p.identity.x ^ (point.colorDirection.w * GOLDEN_RATIO) ^ uint(tick.w);
-            vec4 tint = ccColor(PARTICLE_TRAIL_MOD_COLOR_OVERTIME, age, 1.0, ccParticleRandomPair(key));
-            if (ccParam(PARTICLE_TRAIL_MOD_COLOR_FROM_PARTICLE) != 0.0) {
-                tint = ccByteColor(p.color * tint);
-            }
-
-            point.positionAge.w += tick.x;
-            point.tangentWidth.w = pointWidth(p, point.positionAge.w);
-            point.colorDirection.x = packColor(tint);
-            points[at] = point;
-            if (point.positionAge.w > tick.y) {
-                ++expired;
-            }
-        }
-
-        head = (head + expired) % limits.y;
-        count -= expired;
-
-        // CPU compares the last sampled position even when its point expired above.
-        vec3 delta = lastPosition - position;
-        appendPoint = dot(delta, delta) >= ccParam(PARTICLE_TRAIL_MOD_MIN_DISTANCE_SQUARED);
-    }
-
-    if (appendPoint) {
-        if (count == limits.y) {
-            // Explicit history budget: drop oldest and report overflow, never overrun buffers.
-            head = (head + 1u) % limits.y;
-            --count;
-            if (singleGroup) {
-                control[m + PARTICLE_TRAIL_META_INDEX_PREFIX] = 1u;
-            } else {
-                atomicAdd(control[PARTICLE_TRAIL_CTRL_PENDING_OVERFLOW], 1u);
-            }
-        }
-
-        uint at = pointAt(h, head, count);
-        TrailPoint point;
-        point.positionAge = vec4(position, 0.0);
-        point.tangentWidth = vec4(0.0, 0.0, 0.0, pointWidth(p, 0.0));
-        vec4 tint = ccParam(PARTICLE_TRAIL_MOD_COLOR_FROM_PARTICLE) != 0.0
-            ? p.color
-            : ccColor(PARTICLE_TRAIL_MOD_COLOR_OVERTIME, 0.0, 1.0, ccParticleRandomPair(p.identity.x ^ uint(tick.w)));
-        point.colorDirection = uvec4(packColor(tint), 0u, 0u, at);
-        points[at] = point;
-        ++count;
-
-        if (count == 2u) {
-            uint previous = pointAt(h, head, count - 2u);
-            points[previous].tangentWidth.xyz = position - points[previous].positionAge.xyz;
-        } else if (count > 2u) {
-            uint previous = pointAt(h, head, count - 2u);
-            uint third = pointAt(h, head, count - 3u);
-            vec3 back = points[third].positionAge.xyz - points[previous].positionAge.xyz;
-            vec3 forward = position - points[previous].positionAge.xyz;
-            vec3 tangent = forward - back;
-            if (nearZero(tangent)) {
-                tangent = back;
-            }
-            tangent = safeNormalize(tangent);
-            points[previous].tangentWidth.xyz = tangent;
-            points[previous].colorDirection.y = reverseDirection(tangent, points[third]);
-        }
-    }
-
-    control[m + PARTICLE_TRAIL_META_HEAD] = head;
-    control[m + PARTICLE_TRAIL_META_COUNT] = count;
-    if (count == 0u) return;
-
-    uint last = pointAt(h, head, count - 1u);
-    vec3 tipTangent = position - points[last].positionAge.xyz;
-    if (count <= 2u) {
-        points[last].tangentWidth.xyz = tipTangent;
-    } else {
-        uint previous = pointAt(h, head, count - 2u);
-        vec3 back = safeNormalize(points[previous].positionAge.xyz - points[last].positionAge.xyz);
-        points[last].tangentWidth.xyz = safeNormalize(safeNormalize(tipTangent) - back);
-        points[last].colorDirection.y = reverseDirection(points[last].tangentWidth.xyz, points[previous]);
-        tipTangent = safeNormalize(tipTangent);
-    }
-
-    uint edges = nearZero(tipTangent) ? count - 1u : count;
-    control[m + PARTICLE_TRAIL_META_INDEX_COUNT] = edges * 6u;
-}
-}%
-
-CCProgram trail-scan-counts %{
-precision highp float;
-#include <trail-common>
-
-shared uint sums[64];
-shared uint overflowCount;
-
-void main() {
-    uint h = ccParticleInvocationIndex();
-    uint lane = gl_LocalInvocationID.x;
-    uint value = 0u;
-
-    if (h < limits.x) {
-        value = control[metaBase(h) + PARTICLE_TRAIL_META_INDEX_COUNT];
-    }
-    sums[lane] = value;
-    if (lane == 0u) {
-        overflowCount = 0u;
-    }
-    barrier();
-
-    if (limits.z == 1u && h < limits.x && control[metaBase(h) + PARTICLE_TRAIL_META_INDEX_PREFIX] != 0u) {
-        atomicAdd(overflowCount, 1u);
-    }
-
-    for (uint distance = 1u; distance < 64u; distance *= 2u) {
-        uint addend = 0u;
-        if (lane >= distance) {
-            addend = sums[lane - distance];
-        }
-        barrier();
-        sums[lane] += addend;
-        barrier();
-    }
-
-    if (h < limits.x) {
-        control[metaBase(h) + PARTICLE_TRAIL_META_INDEX_PREFIX] = sums[lane] - value;
-    }
-    if (lane == 63u && ccParticleGroupIndex() < limits.z) {
-        if (limits.z == 1u) {
-            control[PARTICLE_TRAIL_CTRL_OVERFLOW] = overflowCount;
-            control[PARTICLE_TRAIL_CTRL_HEADER_WORDS] = 0u;
-            control[PARTICLE_TRAIL_CTRL_INDEX_COUNT] = sums[lane];
-            control[PARTICLE_TRAIL_CTRL_INSTANCE_COUNT] = 1u;
-        } else {
-            control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + ccParticleGroupIndex()] = sums[lane];
-        }
-    }
-}
-}%
-
-CCProgram trail-scan-sums %{
-precision highp float;
-#include <trail-common>
-
-shared uint blockTotals[64];
-
-void main() {
-    uint lane = gl_LocalInvocationID.x;
-    uint count = limits.z;
-    uint chunk = (count + 63u) / 64u;
-    uint begin = lane * chunk;
-    uint end = min(begin + chunk, count);
-    uint sum = 0u;
-
-    for (uint block = begin; block < end; ++block) {
-        uint value = control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + block];
-        control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + block] = sum;
-        sum += value;
-    }
-
-    blockTotals[lane] = sum;
-    barrier();
-
-    for (uint offset = 1u; offset < 64u; offset *= 2u) {
-        uint addend = 0u;
-        if (lane >= offset) {
-            addend = blockTotals[lane - offset];
-        }
-        barrier();
-        blockTotals[lane] += addend;
-        barrier();
-    }
-
-    uint carry = lane == 0u ? 0u : blockTotals[lane - 1u];
-    for (uint block = begin; block < end; ++block) {
-        control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + block] += carry;
-    }
-
-    if (lane == 63u) {
-        control[PARTICLE_TRAIL_CTRL_OVERFLOW] = control[PARTICLE_TRAIL_CTRL_PENDING_OVERFLOW];
-        control[PARTICLE_TRAIL_CTRL_PENDING_OVERFLOW] = 0u;
-        control[PARTICLE_TRAIL_CTRL_INDEX_COUNT] = blockTotals[63];
-        control[PARTICLE_TRAIL_CTRL_INSTANCE_COUNT] = 1u;
-        control[PARTICLE_TRAIL_CTRL_FIRST_INDEX] = 0u;
-        control[PARTICLE_TRAIL_CTRL_BASE_VERTEX] = 0u;
-        control[PARTICLE_TRAIL_CTRL_FIRST_INSTANCE] = 0u;
-    }
-}
-}%
-
-CCProgram trail-emit-geometry %{
-precision highp float;
-#define CC_TRAIL_USE_CURVES 1
-#include <trail-common>
-
-void main() {
-    uint h = ccParticleInvocationIndex();
-    if (h >= limits.x) return;
-
-    uint m = metaBase(h);
-    uint edges = control[m + PARTICLE_TRAIL_META_INDEX_COUNT] / 6u;
-    if (edges == 0u) return;
-
-    uint head = control[m + PARTICLE_TRAIL_META_HEAD];
-    uint count = control[m + PARTICLE_TRAIL_META_COUNT];
-    ParticleState p = particles[h];
-    uint vertex = h * (limits.y + 1u) * 2u;
-    uint pairCount = edges == count ? count + 1u : count;
-
-    for (uint j = 0u; j < pairCount; ++j) {
-        float u;
-        uint randKey;
-        vec4 baseColor;
-
-        if (j < count) {
-            TrailPoint point = points[pointAt(h, head, j)];
-            u = 1.0 - float(j) / float(count);
-            randKey = p.identity.x ^ j ^ uint(tick.w);
-            baseColor = unpackColor(point.colorDirection.x);
-        } else {
-            u = 0.0;
-            randKey = p.identity.x ^ uint(tick.w);
-            baseColor = p.color;
-        }
-
-        vec4 tint = ccColor(PARTICLE_TRAIL_MOD_COLOR_OVER_TRAIL, u, 1.0, ccParticleRandomPair(randKey));
-        uint packed = packColor(baseColor * tint);
-        if (j < count) {
-            points[pointAt(h, head, j)].colorDirection.z = packed;
-        } else {
-            control[m + PARTICLE_TRAIL_META_TIP_WIDTH] = floatBitsToUint(pointWidth(p, 0.0));
-            control[m + PARTICLE_TRAIL_META_TIP_COLOR] = packed;
-        }
-    }
-
-    uint base = control[m + PARTICLE_TRAIL_META_INDEX_PREFIX] + control[PARTICLE_TRAIL_CTRL_HEADER_WORDS + ccParticleGroupIndex()];
-    for (uint j = 0u; j < edges; ++j) {
-        uint v = vertex + j * 2u;
-        uint at = base + j * 6u;
-        indices[at] = v;
-        indices[at + 1u] = v + 1u;
-        indices[at + 2u] = v + 2u;
-        indices[at + 3u] = v + 2u;
-        indices[at + 4u] = v + 1u;
-        indices[at + 5u] = v + 3u;
     }
 }
 }%
@@ -813,7 +358,8 @@ void main() {
 }
 }%
 
-CCProgram resize-common %{
+CCProgram resize-simulation %{
+precision highp float;
 layout(local_size_x = 64) in;
 #include <compute-common>
 #include <particle-compute/layout>
@@ -821,8 +367,6 @@ layout(local_size_x = 64) in;
 #pragma rate ResizeParams pass
 layout(std140) uniform ResizeParams {
     uvec4 sizes;
-    uvec4 offsets;
-    uvec4 layoutInfo;
 };
 
 #pragma rate OldData pass
@@ -844,11 +388,6 @@ layout(std430) buffer NewData {
 layout(std430) buffer NewControl {
     uint newControl[];
 };
-}%
-
-CCProgram resize-simulation %{
-precision highp float;
-#include <resize-common>
 
 const uint STATE_WORDS = 44u;
 const uint PARTICLE_STATE_START_ROW = 15u;
@@ -857,7 +396,7 @@ void main() {
     uint i = ccParticleInvocationIndex();
     if (i >= sizes.y) return;
 
-    if (layoutInfo.w != 0u) {
+    if (sizes.z != 0u) {
         if (i < sizes.x) {
             newData[i * STATE_WORDS + PARTICLE_STATE_START_ROW] = oldData[i * STATE_WORDS + PARTICLE_STATE_START_ROW];
         }
@@ -891,32 +430,6 @@ void main() {
             newControl[j] = oldControl[j];
         }
         newControl[PARTICLE_SIM_CTRL_GROUP_OFFSETS] = dest;
-    }
-}
-}%
-
-CCProgram resize-trail %{
-precision highp float;
-#include <resize-common>
-
-void main() {
-    uint handle = ccParticleInvocationIndex();
-    if (handle >= sizes.x) return;
-
-    uint oldMeta = PARTICLE_TRAIL_CTRL_HEADER_WORDS + offsets.x + handle * PARTICLE_TRAIL_META_WORDS;
-    uint newMeta = PARTICLE_TRAIL_CTRL_HEADER_WORDS + offsets.y + handle * PARTICLE_TRAIL_META_WORDS;
-    for (uint word = 0u; word < PARTICLE_TRAIL_META_WORDS; ++word) {
-        newControl[newMeta + word] = oldControl[oldMeta + word];
-    }
-
-    uint head = oldControl[oldMeta + PARTICLE_TRAIL_META_HEAD];
-    uint count = oldControl[oldMeta + PARTICLE_TRAIL_META_COUNT];
-    for (uint j = 0u; j < count; ++j) {
-        uint ring = (head + j) % sizes.z;
-        uint offset = (handle * sizes.z + ring) * 12u;
-        for (uint word = 0u; word < 12u; ++word) {
-            newData[offset + word] = oldData[offset + word];
-        }
     }
 }
 }%

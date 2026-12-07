@@ -22,7 +22,7 @@
  THE SOFTWARE.
 */
 
-import { ccclass, tooltip, displayOrder, type, serializable, disallowAnimation, visible, formerlySerializedAs, integer } from 'cc.decorator';
+import { ccclass, tooltip, displayOrder, type, serializable, disallowAnimation, visible } from 'cc.decorator';
 import { Mesh } from '../../3d';
 import { Material, Texture2D } from '../../asset/assets';
 import { ParticleAlignmentSpace, ParticleRenderMode, ParticleSimulationBackend } from '../enum';
@@ -37,14 +37,6 @@ import type { ParticleSystemRendererBase } from './particle-system-renderer-base
 
 type ComputeRendererFactory = (info: ParticleSystemRenderer) => ParticleSystemRendererBase;
 let computeRendererFactory: ComputeRendererFactory | null = null;
-
-export const MAX_COMPUTE_TRAIL_POINTS = 4096;
-
-export function validateComputeTrailPointCount (value: number): void {
-    if (!Number.isInteger(value) || value < 1 || value > MAX_COMPUTE_TRAIL_POINTS) {
-        throw new RangeError('Invalid particle trail capacity or history point budget');
-    }
-}
 
 /** The optional particle-compute feature registers itself without coupling legacy particle builds to WebGPU. */
 export function registerParticleComputeRendererFactory (factory: ComputeRendererFactory): void {
@@ -259,26 +251,6 @@ export default class ParticleSystemRenderer {
     @serializable
     private _simulationBackend = ParticleSimulationBackend.Legacy;
 
-    @serializable
-    @formerlySerializedAs('computeTrailMaxPoints')
-    private _computeTrailMaxPoints = 64;
-
-    /** Bounded GPU trail history; a full ring keeps the most recent points. */
-    @integer
-    @displayOrder(11)
-    public get computeTrailMaxPoints (): number {
-        return this._computeTrailMaxPoints;
-    }
-
-    public set computeTrailMaxPoints (value: number) {
-        validateComputeTrailPointCount(value);
-        const ps = this._particleSystem;
-        if (ps?._trailModule?.enable) {
-            ps.processor?.validateTrailBudget(ps.capacity, value);
-        }
-        this._computeTrailMaxPoints = value;
-    }
-
     @type(ParticleSimulationBackend)
     @displayOrder(10)
     public get simulationBackend (): ParticleSimulationBackend { return this._simulationBackend; }
@@ -407,7 +379,7 @@ export default class ParticleSystemRenderer {
         }
         const processor = this._createProcessor();
         if (this._particleSystem.processor) {
-            if (!this._particleSystem.processor.ownsTrail && this._particleSystem._trailModule) {
+            if (this._particleSystem._trailModule) {
                 this._particleSystem._trailModule._detachFromScene();
                 this._particleSystem._trailModule.clear();
                 this._particleSystem._trailModule.destroy();
@@ -421,10 +393,9 @@ export default class ParticleSystemRenderer {
         this.particleMaterial = useGPU ? this.gpuMaterial : this.cpuMaterial;
         this._particleSystem.processor = processor;
         this._particleSystem._shapeModule?.onInit(this._particleSystem);
-        this._particleSystem._trailModule?.bindParticleSystem(this._particleSystem);
         this._particleSystem.processor.updateAlignSpace(this.alignSpace);
         this._particleSystem.processor.onInit(this._particleSystem);
-        if (!processor.ownsTrail && !useGPU && this._particleSystem._trailModule?.enable) {
+        if (processor instanceof ParticleSystemRendererCPU && this._particleSystem._trailModule?.enable) {
             this._particleSystem._trailModule.onInit(this._particleSystem);
             this._particleSystem._trailModule.updateMaterial();
         }

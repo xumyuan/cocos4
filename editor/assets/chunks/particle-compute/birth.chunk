@@ -51,7 +51,7 @@ vec4 birthAlign(vec3 d) {
     return normalize(vec4(cross(vec3(0.0, 0.0, -1.0), d), 1.0 + dotValue));
 }
 
-ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, uint generation, float arcAngle) {
+ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, float arcAngle) {
     uint randomState = randomKey;
     float initialRand = birthRandom(randomState);
     vec3 pos = vec3(0.0);
@@ -143,7 +143,7 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, uint 
     p.positionLife = vec4(pos, life);
     p.velocityLife = vec4(dir * ccCurve(PARTICLE_MODULE_START_SPEED, time, initialRand), life);
     p.renderVelocity = vec4(p.velocityLife.xyz, 0.0);
-    p.identity = uvec4(uint(birthRandom(randomState) * float(RAND_PERIOD)), handle, generation, 0u);
+    p.identity = uvec4(uint(birthRandom(randomState) * float(RAND_PERIOD)), handle, 0u, 0u);
     ccInitializeParticleModules(p, time, initialRand);
 
     if (shaped && birthRead(birthBase, PARTICLE_BIRTH_ALIGN_TO_DIRECTION) > 0.5 && dot(dir, dir) > 0.0) {

@@ -73,7 +73,7 @@ export interface Disposable {
     destroy(): void;
 }
 
-export type ParticleComputeFamily = 'simulation' | 'trail' | 'render';
+export type ParticleComputeFamily = 'simulation' | 'render';
 
 interface ParticlePass {
     readonly family: ParticleComputeFamily;
@@ -110,16 +110,12 @@ function recordTasks (pipeline: WebPipeline): void {
     const batch = deviceBatches.get(pipeline.device);
     if (!batch?.passes.length) return;
 
-    for (const family of ['simulation', 'trail', 'render'] as const) {
+    for (const family of ['simulation', 'render'] as const) {
         const tasks = batch.passes.filter((task) => task.family === family);
         if (!tasks.length) {
             continue;
         }
-        const passName = family === 'simulation'
-            ? 'ParticleSimulation'
-            : family === 'trail'
-                ? 'ParticleTrail'
-                : 'ParticleRenderPrepare';
+        const passName = family === 'simulation' ? 'ParticleSimulation' : 'ParticleRenderPrepare';
         const queue = pipeline.addRawComputePass(passName).addQueue('');
         const nextWave = new Map<Buffer, number>();
         const waves: ComputeCommand[][] = [];
@@ -273,14 +269,13 @@ export function runParticleComputePass (
 
 export function migrateParticleBuffers (
     device: Device,
-    kernel: 'simulation' | 'trail',
     group: Buffer,
     count: number,
     params: Uint32Array,
     buffers: Record<string, Buffer>,
 ): void {
     const names = Object.keys(buffers);
-    const program = getParticleComputeProgram(device, 'resize', kernel);
+    const program = getParticleComputeProgram(device, 'resize', 'simulation');
     const layout = getParticleComputeBindingLayout(program, ['ResizeParams', ...names]);
     const ubo = device.createBuffer(new BufferInfo(
         BufferUsageBit.UNIFORM | BufferUsageBit.TRANSFER_DST,
@@ -297,7 +292,7 @@ export function migrateParticleBuffers (
         }
         set.update();
         const info = createParticleComputeDispatch(device, Math.ceil(count / PARTICLE_COMPUTE_WORKGROUP_SIZE));
-        runParticleComputePass(device, kernel, group, null, [{
+        runParticleComputePass(device, 'simulation', group, null, [{
             pipeline: program.pipeline,
             set,
             slot: layout.setIndex,

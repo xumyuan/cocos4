@@ -2,17 +2,17 @@
 
 import { EDITOR_NOT_IN_PREVIEW } from 'internal:constants';
 import { cclegacy, Mat4, Quat, v3, Vec2, Vec3, Vec4, warn } from '../../core';
-import { API, Attribute, AttributeName, deviceManager, Format, FormatInfos, PrimitiveMode } from '../../gfx';
+import { API, Attribute, AttributeName, deviceManager, Format, FormatInfos } from '../../gfx';
 import { builtinResMgr } from '../../asset/asset-manager';
-import { Material, RenderingSubMesh, type Texture2D } from '../../asset/assets';
-import { type Pass, scene } from '../../render-scene';
+import { Material, type Texture2D } from '../../asset/assets';
+import type { Pass } from '../../render-scene';
 import type { Camera } from '../../render-scene/scene/camera';
 import type { MacroRecord } from '../../render-scene/core/pass-utils';
 import { type IMaterialInstanceInfo, MaterialInstance } from '../../render-scene/core/material-instance';
 import { type IParticleModule, type Particle, PARTICLE_MODULE_NAME } from '../particle';
 import { ParticleAlignmentSpace, ParticleRenderMode, ParticleSpace } from '../enum';
 import type { ParticleSystem } from '../particle-system';
-import ParticleSystemRenderer, { validateComputeTrailPointCount } from './particle-system-renderer-data';
+import ParticleSystemRenderer from './particle-system-renderer-data';
 import { type ParticleCountInfo, ParticleSystemRendererBase } from './particle-system-renderer-base';
 import ParticleComputeModel from '../models/particle-compute-model';
 import { afterParticleComputeSubmit } from '../compute/particle-compute-effect';
@@ -20,9 +20,7 @@ import { ParticleComputeSimulation } from '../compute/particle-compute-simulatio
 import { ParticleLifetimeWindow } from '../compute/particle-compute-lifetime';
 import { compileParticleComputeBirth, ParticleComputeBirthBatch } from '../compute/particle-compute-birth';
 import { compileParticleComputeModules } from '../compute/particle-compute-modules';
-import { compileParticleComputeTrail, ParticleComputeTrail } from '../compute/particle-compute-trail';
-import type { CompiledParticleComputeTrail } from '../compute/particle-compute-trail';
-import { ParticleComputeModuleConfigTracker, ParticleComputeTrailConfigTracker } from '../compute/compute-config-key';
+import { ParticleComputeModuleConfigTracker } from '../compute/compute-config-key';
 
 const _gravityVec = new Vec3();
 const _gravityMatrix = new Mat4();
@@ -117,16 +115,11 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     private _tmp_velLenScale: Vec4;
     private _defaultMat: Material | null = null;
     private _node_scale: Vec3;
-    private _defaultTrailMat: Material | null = null;
     private _uScaleHandle = 0;
     private _uLenHandle = 0;
     private _uNodeRotHandle = 0;
     private _alignSpace = ParticleAlignmentSpace.View;
     private _inited = false;
-
-    public getDefaultTrailMaterial (): Material | null {
-        return this._defaultTrailMat;
-    }
 
     public updateAlignSpace (space: number): void {
         this._alignSpace = space;
@@ -205,15 +198,13 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         pass.setUniform(this._uScaleHandle, _tempNodeScale.set(nodeScale.x, nodeScale.y, nodeScale.z));
     }
 
-    public onMaterialModified (index: number, material: Material): void {
+    public onMaterialModified (index: number, _material: Material): void {
         if (!this._inited) {
             return;
         }
 
         if (index === 0) {
             this.updateMaterialParams();
-        } else {
-            this.updateTrailMaterial();
         }
     }
 
@@ -361,17 +352,11 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     private _pollPending = false;
     private _nextDrainPoll = 0;
     private _disposed = false;
-    private _trail: ParticleComputeTrail | null = null;
-    private _trailMaterial: Material | null = null;
-    private _computeTrailModel: scene.Model | null = null;
     private _moduleVersion = 0;
     private readonly _gravityComponents: [number, number, number] = [0, -9.8, 0];
     private readonly _moduleTracker = new ParticleComputeModuleConfigTracker();
     private readonly _moduleOptions = { renderMode: ParticleRenderMode.Billboard };
     private _compiledModuleData: Float32Array | null = null;
-    private _trailTracker: ParticleComputeTrailConfigTracker | null = null;
-    private _compiledTrail: CompiledParticleComputeTrail | null = null;
-    private _trailEnabled = false;
 
     public constructor (info: ParticleSystemRenderer) {
         super(info);
@@ -396,8 +381,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
     public get supportsBatchEmission (): boolean { return true; }
 
-    public get ownsTrail (): boolean { return true; }
-
     protected _initModel (): void {
         if (!this._model && this._particleSystem) {
             this._maxCapacity = Math.max(1, this._particleSystem.capacity);
@@ -410,10 +393,9 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     public onInit (ps: ParticleSystem): void {
         try {
             super.onInit(ps);
-            this._validatePoolCapacity(Math.max(1, ps.capacity));
+            ParticleComputeSimulation.validateBudget(deviceManager.gfxDevice, Math.max(1, ps.capacity));
             this._initModel();
             this.updateMaterialParams();
-            this.updateTrailMaterial();
             this.setVertexAttributes();
             const initialCapacity = Math.min(this._maxCapacity, INITIAL_CAPACITY);
             this._simulation = new ParticleComputeSimulation(deviceManager.gfxDevice, initialCapacity, finiteF32(ps.time));
@@ -428,19 +410,9 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         }
     }
 
-    private _validatePoolCapacity (capacity: number): void {
-        ParticleComputeSimulation.validateBudget(deviceManager.gfxDevice, capacity);
-        const ps = this._particleSystem;
-        if (ps?._trailModule?.enable) {
-            this.validateTrailBudget(capacity, ps.renderer.computeTrailMaxPoints);
-        } else if (ps) {
-            validateComputeTrailPointCount(ps.renderer.computeTrailMaxPoints);
-        }
-    }
-
     public onCapacityChanged (capacity: number): void {
         const maxCapacity = Math.max(1, capacity);
-        this._validatePoolCapacity(maxCapacity);
+        ParticleComputeSimulation.validateBudget(deviceManager.gfxDevice, maxCapacity);
 
         const initialCapacity = Math.min(maxCapacity, INITIAL_CAPACITY);
         if (!this._simulation) {
@@ -462,7 +434,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             next.destroy();
             throw error;
         }
-        this._destroyComputeTrail();
         const previous = this._simulation;
         this._simulation = next;
         this._resetRendererState();
@@ -562,7 +533,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         if (model?.dynamicVertices) {
             model.markRendered();
         }
-        this._updateComputeTrail(stepDt, systemTime);
         if (this._model) {
             this._model.enabled = this._mayHaveParticles;
         }
@@ -595,63 +565,29 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
         const target = Math.min(this._maxCapacity, Math.max(previous.capacity * 2, 2 ** Math.ceil(Math.log2(needed))));
         const device = deviceManager.gfxDevice;
-        const ps = this._particleSystem!;
-
-        const oldTrail = this._trail;
-        const oldModel = this._computeTrailModel;
-        const emptyPool = previous.activeBound === 0 && (!oldTrail || !oldTrail.hasHistory);
+        const emptyPool = previous.activeBound === 0;
         const next = emptyPool
             ? previous.createEmptyPool(target)
             : previous.grow(target);
-        let trail: ParticleComputeTrail | null = null;
-        let model: scene.Model | null = null;
         try {
             if (emptyPool) {
                 next.syncTick(previous.tickId);
             }
-            const material = this._trailEnabled ? this._trailMaterial : null;
-            if (oldTrail && material) {
-                trail = emptyPool
-                    ? new ParticleComputeTrail(device, next, oldTrail.maxPoints, this._compiledTrail!)
-                    : oldTrail.grow(next);
-                model = this._createTrailModel(trail, material);
-                if (this._model?.scene && !model.scene) {
-                    ps._getRenderScene().addModel(model);
-                }
-            }
             this._model?.setCapacity(target);
         } catch (error) {
-            if (model) {
-                model.scene?.removeModel(model);
-                cclegacy.director.root.destroyModel(model);
-            }
-            trail?.destroy();
             next.destroy();
-            if (oldTrail && this._trailMaterial) {
-                oldTrail.bindDrawBuffers(this._trailMaterial.passes);
-            }
             throw error;
         }
 
         this._simulation = next;
-        this._trail = trail;
-        this._computeTrailModel = model;
         if (target === this._maxCapacity) {
             this._lifetimeWindow.clear();
         }
         this._bindState();
-        if (oldModel) {
-            oldModel.scene?.removeModel(oldModel);
-            cclegacy.director.root.destroyModel(oldModel);
-        }
         if (emptyPool) {
-            oldTrail?.destroy();
             previous.destroy();
         } else {
-            afterParticleComputeSubmit(device, next.stateBuffer, () => {
-                oldTrail?.destroy();
-                previous.destroy();
-            });
+            afterParticleComputeSubmit(device, next.stateBuffer, () => previous.destroy());
         }
     }
 
@@ -678,49 +614,9 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         this.setVertexAttributes();
     }
 
-    public updateTrailMaterial (): Material | null {
-        const ps = this._particleSystem;
-        if (!ps?._trailModule?.enable) return null;
-
-        let material: Material | null = ps.getMaterialInstance(1);
-        if (!material) {
-            if (!this._defaultTrailMat?.passes.length) {
-                const parent = builtinResMgr.get<Material>('default-trail-material');
-                this._defaultTrailMat = new MaterialInstance({ parent, owner: ps, subModelIdx: 1 });
-            }
-            material = this._defaultTrailMat;
-            ps.setSharedMaterial(material.parent, 1);
-            ps.setMaterialInstance(material, 1);
-        }
-
-        const builtin = builtinResMgr.get<Material>('default-trail-material');
-        const supported = material.effectAsset === builtin?.effectAsset || material.passes.every(
-            (pass) => pass.shaderInfo.descriptors.some((set) => set.buffers.some((buffer) => buffer.name === 'TrailDrawHistory')),
-        );
-        if (!material.passes.length || !supported) {
-            if (!supported) {
-                warn('Compute particle trails require a material that reads TrailDrawHistory.');
-            }
-            this._trailMaterial = null;
-            this._destroyComputeTrail();
-            return null;
-        }
-
-        material.recompileShaders({
-            CC_PARTICLE_TRAIL_PULL: 1,
-            CC_USE_WORLD_SPACE: ps.simulationSpace === ParticleSpace.World || ps._trailModule.space === ParticleSpace.World,
-        });
-        this._trailMaterial = material;
-        this._trail?.bindDrawBuffers(material.passes);
-        this._computeTrailModel?.setSubModelMaterial(0, material);
-        return material;
-    }
-
     public onRebuildPSO (index: number, material: Material): void {
         if (index === 0) {
             this._model?.setSubModelMaterial(0, material);
-        } else if (index === 1) {
-            this._computeTrailModel?.setSubModelMaterial(0, material);
         }
     }
 
@@ -740,58 +636,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         }
     }
 
-    public getOwnedTrailModel (): scene.Model | null {
-        return this._particleSystem?._trailModule?.enable ? this._computeTrailModel : null;
-    }
-
-    public setTrailEnabled (enabled: boolean): void {
-        if (enabled) {
-            const ps = this._particleSystem!;
-            this.validateTrailBudget(ps.capacity, ps.renderer.computeTrailMaxPoints);
-        } else {
-            this._disableComputeTrail();
-        }
-    }
-
-    public validateTrailBudget (capacity: number, maxPoints: number): void {
-        ParticleComputeTrail.validateBudget(deviceManager.gfxDevice, Math.max(1, capacity), maxPoints);
-    }
-
-    private _disableComputeTrail (): void {
-        if (this._trailEnabled) {
-            this._trail?.clearHistory();
-        }
-        this._trailEnabled = false;
-        if (this._computeTrailModel) {
-            this._computeTrailModel.enabled = false;
-            if (this._computeTrailModel.scene) {
-                this._computeTrailModel.scene.removeModel(this._computeTrailModel);
-            }
-        }
-    }
-
-    public attachToScene (): void {
-        super.attachToScene();
-        if (this._computeTrailModel && this._particleSystem) {
-            if (this._computeTrailModel.scene) {
-                this._computeTrailModel.scene.removeModel(this._computeTrailModel);
-            }
-            this._particleSystem._getRenderScene().addModel(this._computeTrailModel);
-        }
-    }
-
-    public detachFromScene (): void {
-        super.detachFromScene();
-        if (this._computeTrailModel?.scene) {
-            this._computeTrailModel.scene.removeModel(this._computeTrailModel);
-        }
-    }
-
-    public onDisable (): void {
-        super.onDisable();
-        this._trail?.clearHistory();
-    }
-
     private _getModuleData (ps: ParticleSystem): Float32Array {
         this._moduleOptions.renderMode = ps.renderer.renderMode;
         const previous = this._compiledModuleData;
@@ -808,96 +652,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             this._moduleTracker.reset();
             throw error;
         }
-    }
-
-    private _updateComputeTrail (dt: number, systemTime: number): void {
-        const ps = this._particleSystem;
-        const simulation = this._simulation;
-        const module = ps?._trailModule;
-        if (!ps || !simulation) {
-            this._destroyComputeTrail();
-            return;
-        }
-        if (!module?.enable) {
-            this._disableComputeTrail();
-            return;
-        }
-        const material = this._trailMaterial ?? this.updateTrailMaterial();
-        if (!material?.passes.length) {
-            this._disableComputeTrail();
-            return;
-        }
-        this._trailEnabled = true;
-        const tracker = this._trailTracker ?? (this._trailTracker = new ParticleComputeTrailConfigTracker());
-        const recompiled = tracker.check(module);
-        if (recompiled) {
-            try {
-                this._compiledTrail = compileParticleComputeTrail(module);
-            } catch (error) {
-                tracker.reset();
-                throw error;
-            }
-        }
-        const compiled = this._compiledTrail!;
-        const maxPoints = ps.renderer.computeTrailMaxPoints;
-        if (!this._trail || this._trail.capacity !== simulation.capacity || this._trail.maxPoints !== maxPoints) {
-            const next = new ParticleComputeTrail(deviceManager.gfxDevice, simulation, maxPoints, compiled);
-            let model: scene.Model;
-            try {
-                model = this._createTrailModel(next, material);
-            } catch (error) {
-                next.destroy();
-                throw error;
-            }
-            this._destroyComputeTrail();
-            this._trail = next;
-            this._computeTrailModel = model;
-        } else if (recompiled) {
-            if (!this.updateTrailMaterial()) return;
-
-            this._trail.configure(compiled);
-        }
-        const toWorld = ps.simulationSpace === ParticleSpace.Local && compiled.space === ParticleSpace.World;
-        this._trail.update(
-            dt,
-            toWorld ? ps.node.worldMatrix : undefined,
-            systemTime,
-            ps.simulationSpace,
-            module.lifeTime ?? 1,
-        );
-        this._computeTrailModel!.enabled = this._mayHaveParticles;
-        if (this._model?.scene && !this._computeTrailModel!.scene) {
-            ps._getRenderScene().addModel(this._computeTrailModel!);
-        }
-    }
-
-    private _createTrailModel (trail: ParticleComputeTrail, material: Material): scene.Model {
-        const ps = this._particleSystem!;
-        trail.bindDrawBuffers(material.passes);
-        const model: scene.Model = cclegacy.director.root.createModel(scene.Model);
-        try {
-            model.node = model.transform = ps.node;
-            model.visFlags = ps.visibility;
-            const subMesh = new RenderingSubMesh([], [], PrimitiveMode.TRIANGLE_LIST, trail.indexBuffer, trail.indirectBuffer, false);
-            subMesh.iaInfo.gpuIndirect = { offset: 0, count: 1, stride: 20 };
-            model.initSubModel(0, subMesh, material);
-            return model;
-        } catch (error) {
-            cclegacy.director.root.destroyModel(model);
-            throw error;
-        }
-    }
-
-    private _destroyComputeTrail (): void {
-        if (this._computeTrailModel) {
-            if (this._computeTrailModel.scene) {
-                this._computeTrailModel.scene.removeModel(this._computeTrailModel);
-            }
-            cclegacy.director.root.destroyModel(this._computeTrailModel);
-            this._computeTrailModel = null;
-        }
-        this._trail?.destroy();
-        this._trail = null;
     }
 
     public beforeRender (): void {
@@ -965,7 +719,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             next.destroy();
             return;
         }
-        this._destroyComputeTrail();
         const previous = this._simulation;
         next.syncTick(this._countTick);
         this._simulation = next;
@@ -995,13 +748,9 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         this._epoch++;
         this._pollPending = false;
         this._births.length = 0;
-        this._trail?.clear();
         if (this._model) {
             this._model.clear();
             this._model.enabled = false;
-        }
-        if (this._computeTrailModel) {
-            this._computeTrailModel.enabled = false;
         }
         this._lastCount = 0;
         this._countValid = true;
@@ -1024,7 +773,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         this._inited = false;
         this._epoch++;
         this._births.length = 0;
-        this._destroyComputeTrail();
         this._simulation?.destroy();
         this._simulation = null;
         super.onDestroy();

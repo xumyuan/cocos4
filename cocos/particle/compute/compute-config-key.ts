@@ -3,9 +3,8 @@
 import { RealCurve } from '../../core/curves/curve';
 import CurveRange from '../animator/curve-range';
 import GradientRange from '../animator/gradient-range';
-import type { ComputeColor, ComputeColorRange, ComputeGradient, ComputeScalar, ParticleComputeCurvePackOptions } from './particle-compute-curves';
+import type { ComputeColor, ComputeColorRange, ComputeGradient, ComputeScalar } from './particle-compute-curves';
 import type { ParticleComputeModuleOptions, ParticleComputeModuleSource } from './particle-compute-modules';
-import type { ParticleComputeTrailSource } from './particle-compute-trail';
 
 const evaluateRange = CurveRange.prototype.evaluate;
 const evaluateSpline = RealCurve.prototype.evaluate;
@@ -329,28 +328,6 @@ export class ParticleComputeModuleConfigTracker extends ConfigSnapshot {
             this.value(noise.remapZ);
         }
 
-        return this.end();
-    }
-}
-
-/** @engineInternal */
-export class ParticleComputeTrailConfigTracker extends ConfigSnapshot {
-    public constructor () {
-        super(64);
-    }
-
-    public check (source: ParticleComputeTrailSource, options: ParticleComputeCurvePackOptions | number = defaultOptions): boolean {
-        this.begin();
-        this.value(typeof options === 'number' ? options : options.samples);
-        this.value(typeof options === 'number' ? undefined : options.optimizeLut);
-        this.value(source.minParticleDistance);
-        this.value(source.widthFromParticle);
-        this.value(source.colorFromParticle);
-        this.value(source.space);
-        // Lifetime is supplied to the frame update independently of the packed trail data.
-        this.scalar(source.widthRatio);
-        this.color(source.colorOvertime);
-        this.color(source.colorOverTrail);
         return this.end();
     }
 }

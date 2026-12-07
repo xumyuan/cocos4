@@ -32,7 +32,6 @@ import { cclegacy } from '../../core';
 import { Pass } from '../../render-scene';
 import type { ParticleSystem } from '../particle-system';
 import type { Root } from '../../root';
-import type { Model } from '../../render-scene/scene/model';
 
 export interface ParticleCountInfo {
     readonly value: number;
@@ -153,15 +152,6 @@ export abstract class ParticleSystemRendererBase {
 
     /** Conservative activity, separate from potentially delayed GPU statistics. */
     public hasAliveParticles (): boolean { return this.getParticleCount() > 0; }
-
-    /** Whether the backend owns Trail simulation and rendering. */
-    public get ownsTrail (): boolean { return false; }
-
-    public getOwnedTrailModel (): Model | null { return null; }
-
-    public setTrailEnabled (_enabled: boolean): void {}
-
-    public validateTrailBudget (_capacity: number, _maxPoints: number): void {}
 
     public getParticleCountAsync (): Promise<number> { return Promise.resolve(this.getParticleCount()); }
 

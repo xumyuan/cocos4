@@ -230,12 +230,9 @@ export class ParticleComputeSimulation {
         flushParticleComputeCommands(this._device, this._state);
         const next = new ParticleComputeSimulation(this._device, capacity, 0, this._seed, this._enableStateReadback);
         try {
-            const params = new Uint32Array(12);
-            params[0] = this.capacity;
-            params[1] = capacity;
-            params[11] = Number(emptyPool);
+            const params = new Uint32Array([this.capacity, capacity, Number(emptyPool), 0]);
             const copyCount = emptyPool ? Math.min(this.capacity, capacity) : capacity;
-            migrateParticleBuffers(this._device, 'simulation', next._state, copyCount, params, {
+            migrateParticleBuffers(this._device, next._state, copyCount, params, {
                 OldData: this._state,
                 OldControl: this._control,
                 NewData: next._state,

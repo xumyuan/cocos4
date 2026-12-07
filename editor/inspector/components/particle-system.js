@@ -172,7 +172,6 @@ exports.template = /* html*/`
             </div>
             <ui-prop id="simulation-backend" type="dump" key="renderer.value.simulationBackend" displayName="Simulation Backend"></ui-prop>
             <ui-label id="compute-backend-tip" value="${COMPUTE_BACKEND_TIP}"></ui-label>
-            <ui-prop id="compute-trail-points" type="dump" key="renderer.value.computeTrailMaxPoints" displayName="Compute Trail Max Points"></ui-prop>
             <ui-prop type="dump" key="renderer.value.renderMode"></ui-prop>
             <ui-prop type="dump" key="renderer.value.velocityScale"></ui-prop>
             <ui-prop type="dump" key="renderer.value.lengthScale"></ui-prop>
@@ -216,10 +215,11 @@ exports.methods = {
             ? ((legacyGPU?.values?.[index] ?? legacyGPU?.value) ? analytic : cpu) : value);
         return {
             legacy: values.every(value => value === legacy),
+            cpu: effective.every(value => value === cpu),
             analytic: effective.every(value => value === analytic),
             compute: effective.some(value => value === compute),
             mixed: effective.some(value => value !== effective[0]),
-            supportsCPUModules: effective.every(value => value === cpu || value === compute),
+            supportsLimitModule: effective.every(value => value === cpu || value === compute),
         };
     },
 
@@ -227,12 +227,11 @@ exports.methods = {
         const state = this.getBackendState();
         this.$.useGPU.style.display = state.legacy ? '' : 'none';
         this.$.computeBackendTip.style.display = state.compute ? '' : 'none';
-        this.$.computeTrailPoints.style.display = state.compute ? '' : 'none';
-        this.$.limitModule.style.display = state.supportsCPUModules ? '' : 'none';
-        this.$.trailModule.style.display = state.supportsCPUModules ? '' : 'none';
+        this.$.limitModule.style.display = state.supportsLimitModule ? '' : 'none';
+        this.$.trailModule.style.display = state.cpu ? '' : 'none';
         for (const [element, disabled] of [
             [this.$.cpuMaterial, state.analytic || state.mixed],
-            [this.$.trailMaterial, !state.supportsCPUModules],
+            [this.$.trailMaterial, !state.cpu],
             [this.$.gpuMaterial, !state.analytic || state.mixed],
         ]) {
             if (disabled) {
@@ -711,7 +710,6 @@ exports.$ = {
     useGPU: '#use-gpu',
     simulationBackend: '#simulation-backend',
     computeBackendTip: '#compute-backend-tip',
-    computeTrailPoints: '#compute-trail-points',
     limitModule: '#limit-module',
     trailModule: '#trail-module',
     cpuMaterial: '.cpu-material',

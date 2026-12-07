@@ -12,5 +12,4 @@ export { ParticleSimulationBackend } from '../cocos/particle/enum';
 export { ComputeSimControlOffset, ParticleComputeSimulation } from '../cocos/particle/compute/particle-compute-simulation';
 export { compileParticleComputeBirth } from '../cocos/particle/compute/particle-compute-birth';
 export { compileParticleComputeModules } from '../cocos/particle/compute/particle-compute-modules';
-export { ParticleComputeTrail, compileParticleComputeTrail } from '../cocos/particle/compute/particle-compute-trail';
 export { default as ParticleComputeModel } from '../cocos/particle/models/particle-compute-model';

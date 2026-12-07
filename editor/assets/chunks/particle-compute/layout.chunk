@@ -115,24 +115,6 @@ const uint PARTICLE_SIM_CTRL_ARC_LAST_TIME = 11u;
 const uint PARTICLE_SIM_CTRL_RING = 12u;
 const uint PARTICLE_SIM_CTRL_HEADER_WORDS = 24u;
 
-const uint PARTICLE_TRAIL_MOD_WIDTH = 0u;
-const uint PARTICLE_TRAIL_MOD_COLOR_OVERTIME = 1u;
-const uint PARTICLE_TRAIL_MOD_COLOR_OVER_TRAIL = 2u;
-const uint PARTICLE_TRAIL_MOD_WIDTH_FROM_PARTICLE = 3u;
-const uint PARTICLE_TRAIL_MOD_COLOR_FROM_PARTICLE = 4u;
-const uint PARTICLE_TRAIL_MOD_MIN_DISTANCE_SQUARED = 5u;
-const uint PARTICLE_TRAIL_MOD_HEADER_WORDS = 16u;
-
-const uint PARTICLE_TRAIL_META_GENERATION = 0u;
-const uint PARTICLE_TRAIL_META_PHASE = 1u;
-const uint PARTICLE_TRAIL_META_HEAD = 2u;
-const uint PARTICLE_TRAIL_META_COUNT = 3u;
-const uint PARTICLE_TRAIL_META_INDEX_COUNT = 4u;
-const uint PARTICLE_TRAIL_META_INDEX_PREFIX = 5u;
-const uint PARTICLE_TRAIL_META_TIP_WIDTH = 6u;
-const uint PARTICLE_TRAIL_META_TIP_COLOR = 7u;
-const uint PARTICLE_TRAIL_META_WORDS = 8u;
-
 const uint PARTICLE_SCALAR_LOW = 0u;
 const uint PARTICLE_SCALAR_HIGH = 1u;
 const uint PARTICLE_SCALAR_COUNT = 2u;
@@ -161,15 +143,6 @@ const uint PARTICLE_DRAW_INSTANCE_COUNT = 1u;
 const uint PARTICLE_DRAW_FIRST_INDEX = 2u;
 const uint PARTICLE_DRAW_BASE_VERTEX = 3u;
 const uint PARTICLE_DRAW_FIRST_INSTANCE = 4u;
-
-const uint PARTICLE_TRAIL_CTRL_INDEX_COUNT = PARTICLE_DRAW_INDEX_COUNT;
-const uint PARTICLE_TRAIL_CTRL_INSTANCE_COUNT = PARTICLE_DRAW_INSTANCE_COUNT;
-const uint PARTICLE_TRAIL_CTRL_FIRST_INDEX = PARTICLE_DRAW_FIRST_INDEX;
-const uint PARTICLE_TRAIL_CTRL_BASE_VERTEX = PARTICLE_DRAW_BASE_VERTEX;
-const uint PARTICLE_TRAIL_CTRL_FIRST_INSTANCE = PARTICLE_DRAW_FIRST_INSTANCE;
-const uint PARTICLE_TRAIL_CTRL_OVERFLOW = 5u;
-const uint PARTICLE_TRAIL_CTRL_PENDING_OVERFLOW = 6u;
-const uint PARTICLE_TRAIL_CTRL_HEADER_WORDS = 8u;
 
 const uint PARTICLE_RENDER_VERTEX_POSITION_X = 0u;
 const uint PARTICLE_RENDER_VERTEX_POSITION_Y = 1u;
@@ -226,5 +199,5 @@ struct ParticleState {
     vec4 startRotation;  // quaternion after render-mode filtering
     vec4 deltaRotation;  // accumulated quaternion (CPU localMat equivalent)
     vec4 rotation;       // CPU rendering encoding: Euler or quat.xyz (+10 for negative w)
-    uvec4 identity;      // seed, stable handle, generation, flags (bit 0: rotation initialized)
+    uvec4 identity;      // seed, stable handle, reserved, flags (bit 0: rotation initialized)
 };

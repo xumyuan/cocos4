@@ -815,7 +815,6 @@ export default class ParticleSystemRendererCPU extends ParticleSystemRendererBas
             if (texture && texture.isAlphaAtlas) {
                 this._trailDefines[CC_USE_EMBEDDED_ALPHA] = true;
             }
-            this._trailDefines.CC_PARTICLE_TRAIL_PULL = 0;
             mat.recompileShaders(this._trailDefines);
             trailModule.updateMaterial();
         }
