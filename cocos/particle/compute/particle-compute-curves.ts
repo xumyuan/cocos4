@@ -4,7 +4,8 @@ import CurveRange from '../animator/curve-range';
 import GradientRange from '../animator/gradient-range';
 import { Gradient } from '../../core/curves/gradient';
 import { Color } from '../../core/math/color';
-import { RealCurve } from '../../core/curves/curve';
+import { ExtrapolationMode, RealCurve, RealInterpolationMode } from '../../core/curves/curve';
+import { clamp01, EPSILON } from '../../core/math/utils';
 
 export const DEFAULT_PARTICLE_COMPUTE_CURVE_SAMPLES = 128;
 export const PARTICLE_COMPUTE_SCALAR_LUT_REL_TOL = 0.002;
@@ -16,7 +17,9 @@ export const ComputeScalarOffset = {
     LOW: 0,
     HIGH: 1,
     COUNT: 2,
-    WORDS: 3,
+    MIN_TIME: 3,
+    INV_RANGE: 4,
+    WORDS: 5,
 } as const;
 
 export const ComputeColorOffset = {
@@ -49,6 +52,7 @@ export const ComputeGradientKeyOffset = {
 export interface ParticleComputeCurvePackOptions {
     readonly samples?: number;
     readonly optimizeLut?: boolean;
+    readonly trimCurveDomain?: boolean;
 }
 
 export interface ComputeScalarCurve {
@@ -89,6 +93,39 @@ function isStandardSpline (curve: RealCurve): boolean {
     return curve instanceof RealCurve && curve.evaluate === evaluateSpline;
 }
 
+function activeBoundary (curve: RealCurve, fromStart: boolean): number {
+    const last = curve.keyFramesCount - 1;
+    const edge = fromStart ? 0 : last;
+    const step = fromStart ? 1 : -1;
+    const edgeTime = curve.getKeyframeTime(edge);
+    if (fromStart ? edgeTime > 0 : edgeTime < 1) {
+        const mode = fromStart ? curve.preExtrapolation : curve.postExtrapolation;
+        const flat = mode === ExtrapolationMode.CLAMP || (mode === ExtrapolationMode.LINEAR
+            && curve.getKeyframeValue(edge).value === curve.getKeyframeValue(edge + step).value);
+        if (!flat) return fromStart ? 0 : 1;
+    }
+
+    const opposite = fromStart ? last : 0;
+    for (let i = edge; i !== opposite; i += step) {
+        const segment = fromStart ? i : i - 1;
+        const start = curve.getKeyframeTime(segment);
+        const end = curve.getKeyframeTime(segment + 1);
+        // RealCurve can snap to either key within its binary search epsilon.
+        const padding = end - start <= EPSILON ? EPSILON : 0;
+        if (end + padding <= 0 || start - padding >= 1) {
+            continue;
+        }
+
+        const prev = curve.getKeyframeValue(segment);
+        const next = curve.getKeyframeValue(segment + 1);
+        if (prev.value !== next.value
+            || (prev.interpolationMode === RealInterpolationMode.CUBIC && (prev.rightTangent !== 0 || next.leftTangent !== 0))) {
+            return clamp01(fromStart ? start - padding : end + padding);
+        }
+    }
+    return clamp01(curve.getKeyframeTime(opposite));
+}
+
 function finite (value: number): number {
     if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value))) {
         throw new RangeError('Particle module data must be finite f32');
@@ -126,6 +163,7 @@ export class ParticleComputeCurvePacker {
     public readonly samples: number;
 
     private readonly _optimize: boolean;
+    private readonly _trimCurveDomain: boolean;
 
     public constructor (
         headerFloats = PARTICLE_COMPUTE_MODULE_HEADER_FLOATS,
@@ -140,6 +178,7 @@ export class ParticleComputeCurvePacker {
         this.values = new Array(headerFloats).fill(0);
         this.samples = samples;
         this._optimize = settings.optimizeLut ?? true;
+        this._trimCurveDomain = settings.trimCurveDomain ?? true;
     }
 
     public append (values: readonly number[]): number {
@@ -192,10 +231,42 @@ export class ParticleComputeCurvePacker {
                 || (mode === Mode.TwoCurves && isStandardSpline(source.splineMin) && isStandardSpline(source.splineMax)))) {
             const curves = mode === Mode.Curve ? [source.spline] : [source.splineMin, source.splineMax];
             const evaluate = (t: number): number[] => curves.map((spline) => Math.fround(finite(spline.evaluate(t) * source.multiplier)));
-            const tables = this._optimize && curves.every((spline) => spline.keyFramesCount <= 1)
-                ? evaluate(0).map((v) => [v])
-                : this.bake(evaluate, false);
-            return this.scalarTables(tables);
+            if (!this._trimCurveDomain) {
+                if (this._optimize && curves.every((spline) => spline.keyFramesCount <= 1)) {
+                    return this.scalarTables(evaluate(0).map((v) => [v]));
+                }
+                return this.scalarTables(this.bake(evaluate, false));
+            }
+
+            let minTime = 1;
+            let maxTime = 0;
+            for (const spline of curves) {
+                if (spline.keyFramesCount <= 1) {
+                    continue;
+                }
+                const start = activeBoundary(spline, true);
+                const end = activeBoundary(spline, false);
+                if (start < end) {
+                    minTime = Math.min(minTime, start);
+                    maxTime = Math.max(maxTime, end);
+                }
+            }
+
+            if (minTime >= maxTime) {
+                const count = this._optimize ? 1 : this.samples;
+                return this.scalarTables(evaluate(0).map((v) => new Array<number>(count).fill(v)));
+            }
+
+            // Clipping at 0 or 1 can also leave a sub-epsilon interval.
+            if (maxTime - minTime < EPSILON) {
+                minTime = Math.max(0, minTime - EPSILON);
+                maxTime = Math.min(1, maxTime + EPSILON);
+            }
+            // Anchor the bake to the stored f32 origin, rounding outward to include the first active key.
+            minTime = Math.fround(Math.fround(minTime) > minTime ? minTime * (1 - 2 ** -24) : minTime);
+            const range = maxTime - minTime;
+            const tables = this.bake((u) => evaluate(u === 1 ? maxTime : minTime + u * range), false);
+            return this.scalarTables(tables, minTime, 1 / range);
         }
 
         const evaluate = (t: number, random: number): number => finite(
@@ -230,7 +301,7 @@ export class ParticleComputeCurvePacker {
         return this.scalarTables(tables);
     }
 
-    private scalarTables (tables: number[][]): number {
+    private scalarTables (tables: number[][], minTime = 0, invRange = 1): number {
         const [low, high] = tables;
         const a = this.append(low);
         const b = high && high.some((v, i) => v !== low[i]) ? this.append(high) : a;
@@ -240,6 +311,8 @@ export class ParticleComputeCurvePacker {
         descriptor[offsets.LOW] = a;
         descriptor[offsets.HIGH] = b;
         descriptor[offsets.COUNT] = low.length;
+        descriptor[offsets.MIN_TIME] = low.length === 1 ? 0 : minTime;
+        descriptor[offsets.INV_RANGE] = low.length === 1 ? 0 : invRange;
         return this.append(descriptor);
     }
 

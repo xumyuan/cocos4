@@ -223,6 +223,7 @@ export class ParticleComputeModuleConfigTracker extends ConfigSnapshot {
         this.begin();
         this.value(options.samples);
         this.value(options.optimizeLut);
+        this.value(options.trimCurveDomain ?? true);
         this.value(options.renderMode);
         this.value(source.startSize3D);
         this.value(source.startRotation3D);

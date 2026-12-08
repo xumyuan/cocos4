@@ -111,7 +111,9 @@ const uint PARTICLE_SIM_CTRL_HEADER_WORDS = 17u;
 const uint PARTICLE_SCALAR_LOW = 0u;
 const uint PARTICLE_SCALAR_HIGH = 1u;
 const uint PARTICLE_SCALAR_COUNT = 2u;
-const uint PARTICLE_SCALAR_WORDS = 3u;
+const uint PARTICLE_SCALAR_MIN_TIME = 3u;
+const uint PARTICLE_SCALAR_INV_RANGE = 4u;
+const uint PARTICLE_SCALAR_WORDS = 5u;
 
 const uint PARTICLE_COLOR_MODE = 0u;
 const uint PARTICLE_COLOR_FIRST = 1u;

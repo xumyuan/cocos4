@@ -48,7 +48,10 @@ float ccCurve(uint headerOffset, float time, float randomRatio) {
         return a == b ? low : mix(low, ccParam(b), randomRatio);
     }
 
-    float at = clamp(time, 0.0, 1.0) * float(count - 1u);
+    float minTime = ccParam(descriptor + PARTICLE_SCALAR_MIN_TIME);
+    float invRange = ccParam(descriptor + PARTICLE_SCALAR_INV_RANGE);
+    float u = clamp((time - minTime) * invRange, 0.0, 1.0);
+    float at = u * float(count - 1u);
     uint lo = uint(floor(at));
     uint hi = uint(ceil(at));
     float frac = fract(at);

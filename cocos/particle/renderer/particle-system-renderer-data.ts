@@ -251,6 +251,11 @@ export default class ParticleSystemRenderer {
     @serializable
     private _simulationBackend = ParticleSimulationBackend.Legacy;
 
+    @serializable
+    @disallowAnimation
+    @tooltip('i18n:particleSystemRenderer.trimCurveDomain')
+    public trimCurveDomain = true;
+
     @type(ParticleSimulationBackend)
     @displayOrder(10)
     public get simulationBackend (): ParticleSimulationBackend { return this._simulationBackend; }

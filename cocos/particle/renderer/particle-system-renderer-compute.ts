@@ -355,7 +355,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     private _moduleVersion = 0;
     private readonly _gravityComponents: [number, number, number] = [0, -9.8, 0];
     private readonly _moduleTracker = new ParticleComputeModuleConfigTracker();
-    private readonly _moduleOptions = { renderMode: ParticleRenderMode.Billboard };
+    private readonly _moduleOptions = { renderMode: ParticleRenderMode.Billboard, trimCurveDomain: true };
     private _compiledModuleData: Float32Array | null = null;
 
     public constructor (info: ParticleSystemRenderer) {
@@ -638,6 +638,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
     private _getModuleData (ps: ParticleSystem): Float32Array {
         this._moduleOptions.renderMode = ps.renderer.renderMode;
+        this._moduleOptions.trimCurveDomain = ps.renderer.trimCurveDomain;
         const previous = this._compiledModuleData;
         if (!this._moduleTracker.check(ps, this._moduleOptions) && previous) return previous;
 

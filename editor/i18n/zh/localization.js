@@ -457,6 +457,7 @@ module.exports = link(mixin({
         particleMaterial: '粒子使用的材质',
         trailMaterial: '拖尾使用的材质',
         useGPU: '是否启用GPU粒子',
+        trimCurveDomain: '烘焙 Compute 粒子曲线时裁剪首尾平直段。关闭后按完整时间范围采样。',
     },
     UIRenderer: {
         srcBlendFactor: '原始混合因子',

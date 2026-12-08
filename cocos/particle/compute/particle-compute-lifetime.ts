@@ -16,7 +16,9 @@ function lifetimeBound (data: Float32Array, time: number): number {
     const high = data[descriptor + Scalar.HIGH];
     if (count <= 1) return Math.max(data[low], data[high]);
 
-    const at = Math.fround(Math.max(0, Math.min(time, 1)) * (count - 1));
+    const delta = Math.fround(time - data[descriptor + Scalar.MIN_TIME]);
+    const u = Math.fround(delta * data[descriptor + Scalar.INV_RANGE]);
+    const at = Math.fround(Math.max(0, Math.min(u, 1)) * (count - 1));
     const a = Math.floor(at);
     const b = Math.ceil(at);
     const t = at - a;
