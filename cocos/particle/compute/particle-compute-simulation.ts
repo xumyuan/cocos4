@@ -94,7 +94,7 @@ export class ParticleComputeSimulation {
     private _control!: Buffer;
     private _births!: Buffer;
     private _modules!: Buffer;
-    private _lastModuleRef: Float32Array | null = null;
+    private _lastModuleRef: Uint32Array | null = null;
     private _lastModuleVersion?: number;
     private _tick = 0;
     private _epoch = 0;
@@ -106,7 +106,6 @@ export class ParticleComputeSimulation {
     private _birthWords = new Uint32Array(INITIAL_BIRTH_BATCHES * BIRTH_BATCH_WORDS);
     private _birthFloats = new Float32Array(this._birthWords.buffer);
     private readonly _seed: number;
-    private readonly _enableStateReadback: boolean;
 
     public static validateBudget (device: Device, capacity: number): SimulationBudget {
         validateParticleComputeCapacity(capacity);
@@ -127,9 +126,7 @@ export class ParticleComputeSimulation {
         public readonly capacity: number,
         initialTime = 0,
         seed: number | undefined = undefined,
-        enableStateReadback = false,
     ) {
-        this._enableStateReadback = enableStateReadback;
         if (_device.gfxAPI !== API.WEBGPU) {
             throw new Error('Compute particles require WebGPU');
         }
@@ -159,8 +156,7 @@ export class ParticleComputeSimulation {
 
         try {
             this._shared = getSharedSimulationResources(_device);
-            const stateUsage = enableStateReadback ? BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_SRC : BufferUsageBit.STORAGE;
-            this._state = buffer(budget.stateBytes, stateUsage, PARTICLE_COMPUTE_STATE_STRIDE);
+            this._state = buffer(budget.stateBytes, BufferUsageBit.STORAGE, PARTICLE_COMPUTE_STATE_STRIDE);
             this._control = buffer(budget.controlBytes, BufferUsageBit.STORAGE | BufferUsageBit.TRANSFER_SRC);
             this._parameters = buffer(this._paramWords.byteLength, BufferUsageBit.UNIFORM);
             this._births = buffer(this._birthWords.byteLength);
@@ -220,7 +216,7 @@ export class ParticleComputeSimulation {
 
     private _resize (capacity: number, emptyPool: boolean): ParticleComputeSimulation {
         flushParticleComputeCommands(this._device, this._state);
-        const next = new ParticleComputeSimulation(this._device, capacity, 0, this._seed, this._enableStateReadback);
+        const next = new ParticleComputeSimulation(this._device, capacity, 0, this._seed);
         try {
             const params = new Uint32Array([this.capacity, capacity, Number(emptyPool), 0]);
             const copyCount = emptyPool ? Math.min(this.capacity, capacity) : capacity;
@@ -251,7 +247,7 @@ export class ParticleComputeSimulation {
     public tick (
         dt: number,
         batches: readonly ParticleComputeBirthBatch[],
-        moduleData: Float32Array,
+        moduleData: Uint32Array,
         systemTime: number,
         gravity?: readonly [number, number, number],
         moduleVersion?: number,
@@ -439,7 +435,7 @@ export class ParticleComputeSimulation {
         return next;
     }
 
-    private _uploadModules (data: Float32Array, version?: number): void {
+    private _uploadModules (data: Uint32Array, version?: number): void {
         if (this._lastModuleRef === data && this._lastModuleVersion === version) return;
 
         if (data.byteLength > this._modules.size) {

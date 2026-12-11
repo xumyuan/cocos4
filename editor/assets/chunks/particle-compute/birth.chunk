@@ -143,19 +143,13 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, float
     p.positionLife = vec4(pos, life);
     p.velocityLife = vec4(dir * ccCurve(PARTICLE_MODULE_START_SPEED, time, initialRand), life);
     p.renderVelocity = vec4(p.velocityLife.xyz, 0.0);
-    p.identity = uvec4(uint(birthRandom(randomState) * float(RAND_PERIOD)), handle, 0u, 0u);
-    ccInitializeParticleModules(p, time, initialRand);
+    p.colorSeedFlags.z = uint(birthRandom(randomState) * float(RAND_PERIOD));
+    p.colorSeedFlags.w = 0u;
+    ccInitializeParticleModules(p, handle, time, initialRand);
 
     if (shaped && birthRead(birthBase, PARTICLE_BIRTH_ALIGN_TO_DIRECTION) > 0.5 && dot(dir, dir) > 0.0) {
         vec3 e = birthToEuler(normalize(ccQuaternionMultiply(birthAlign(dir), ccQuaternionFromEuler(p.rotation.xyz))));
         p.rotation = vec4(e, 0.0);
-        uint mode = uint(birthRead(birthBase, PARTICLE_BIRTH_RENDER_MODE));
-        if (mode == PARTICLE_RENDER_MODE_STRETCHED_BILLBOARD) {
-            e = vec3(0.0);
-        } else if (mode == PARTICLE_RENDER_MODE_HORIZONTAL_BILLBOARD || mode == PARTICLE_RENDER_MODE_VERTICAL_BILLBOARD) {
-            e = vec3(0.0, 0.0, e.z);
-        }
-        p.startRotation = ccQuaternionFromEuler(e);
     }
 
     return p;

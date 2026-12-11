@@ -60,10 +60,10 @@ layout(std430) readonly buffer BirthWords {
 
 #pragma rate ModuleWords pass
 layout(std430) readonly buffer ModuleWords {
-    float moduleWords[];
+    uint moduleWords[];
 };
 
-float ccModuleData(uint index) {
+uint ccParamU(uint index) {
     return moduleWords[index];
 }
 }%
@@ -93,10 +93,7 @@ void writeInstance(uint i, ParticleState p, uint stride, bool animated) {
     vertices[base + PARTICLE_RENDER_VERTEX_ROTATION_Y] = floatBitsToUint(p.rotation.y);
     vertices[base + PARTICLE_RENDER_VERTEX_ROTATION_Z] = floatBitsToUint(p.rotation.z);
 
-    // State colors are quantized normalized bytes. roundEven avoids losing a
-    // byte to f32 division/multiplication error, and matches Uint8ClampedArray.
-    uvec4 c = uvec4(roundEven(clamp(p.color, 0.0, 1.0) * 255.0));
-    vertices[base + PARTICLE_RENDER_VERTEX_COLOR] = c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
+    vertices[base + PARTICLE_RENDER_VERTEX_COLOR] = p.colorSeedFlags.y;
 
     if (stride == PARTICLE_RENDER_VERTEX_STRETCHED_WORDS) {
         vertices[base + PARTICLE_RENDER_VERTEX_VELOCITY_X] = floatBitsToUint(p.renderVelocity.x);
@@ -214,7 +211,7 @@ void main() {
             if (begin <= spawnIndex && spawnIndex < end && spawnIndex < accepted) {
                 uint key = ccParticleHash((emitted + spawnIndex + floatBitsToUint(float(simMeta.y))) ^ (simMeta.z & 0xbfffffffu));
                 p = ccSpawnParticle(snapshot, key, h, angle);
-                if ((uint(ccParam(PARTICLE_MODULE_FLAGS)) & PARTICLE_MODULE_FLAG_TEXTURE) == 0u) {
+                if ((ccParamU(PARTICLE_MODULE_FLAGS) & PARTICLE_MODULE_FLAG_TEXTURE) == 0u) {
                     p.startSize.w = states[h].startSize.w;
                 }
                 alive = true;
@@ -240,25 +237,47 @@ void main() {
         p.positionLife.w = remaining;
 
         if (p.positionLife.w >= 0.0) {
-            uint previousFlags = p.identity.w;
-            ccApplyParticleModules(p, gravityDt.w, timeInfo.x, simMeta.x, gravityDt.xyz);
+            uint flags = ccParamU(PARTICLE_MODULE_FLAGS);
+            uint previousFlags = p.colorSeedFlags.w;
+            ccApplyParticleModules(p, h, flags, gravityDt.w, timeInfo.x, simMeta.x, gravityDt.xyz);
             p.positionLife.xyz += p.renderVelocity.xyz * gravityDt.w;
+
+            // Limit copies the final velocity back to velocityLife. Only Velocity alone needs a separate stored value.
+            bool separateVelocity = (flags & (PARTICLE_MODULE_FLAG_VELOCITY | PARTICLE_MODULE_FLAG_LIMIT)) == PARTICLE_MODULE_FLAG_VELOCITY;
+            if (separateVelocity) {
+                p.colorSeedFlags.w |= PARTICLE_STATE_FLAG_SEPARATE_VELOCITY;
+            } else {
+                p.colorSeedFlags.w &= ~PARTICLE_STATE_FLAG_SEPARATE_VELOCITY;
+            }
 
             if (spawnIndex < accepted) {
                 states[h] = p;
             } else {
                 states[h].positionLife = p.positionLife;
                 states[h].velocityLife = p.velocityLife;
-                states[h].renderVelocity = p.renderVelocity;
-                states[h].size = p.size;
-                states[h].color = p.color;
-                states[h].deltaRotation = p.deltaRotation;
-                states[h].rotation = p.rotation;
-
-                // Rotation can initialize its base quaternion several ticks after birth.
-                if (p.identity.w != previousFlags) {
-                    states[h].startRotation = p.startRotation;
-                    states[h].identity.w = p.identity.w;
+                if (separateVelocity) {
+                    states[h].renderVelocity.xyz = p.renderVelocity.xyz;
+                }
+                if ((flags & PARTICLE_MODULE_FLAG_TEXTURE) != 0u) {
+                    states[h].renderVelocity.w = p.renderVelocity.w;
+                }
+                if ((flags & PARTICLE_MODULE_FLAG_SIZE) != 0u) {
+                    states[h].size = p.size;
+                } else {
+                    states[h].size.w = p.size.w;
+                }
+                if ((flags & PARTICLE_MODULE_FLAG_COLOR) != 0u) {
+                    states[h].colorSeedFlags.y = p.colorSeedFlags.y;
+                }
+                if ((flags & PARTICLE_MODULE_FLAG_ROTATION) != 0u) {
+                    states[h].deltaRotation = p.deltaRotation;
+                    states[h].rotation = p.rotation;
+                    if ((previousFlags & PARTICLE_STATE_FLAG_ROTATION_INITIALIZED) == 0u) {
+                        states[h].startRotation = p.startRotation;
+                    }
+                }
+                if (p.colorSeedFlags.w != previousFlags) {
+                    states[h].colorSeedFlags.w = p.colorSeedFlags.w;
                 }
             }
         } else {
@@ -353,7 +372,11 @@ void main() {
     }
     uint outputIndex = counters[offsets + i / 64u] + prefix;
     if (outputIndex < count) {
-        writeInstance(outputIndex, particles[i], renderInfo.z, renderInfo.w != 0u);
+        ParticleState p = particles[i];
+        if ((p.colorSeedFlags.w & PARTICLE_STATE_FLAG_SEPARATE_VELOCITY) == 0u) {
+            p.renderVelocity.xyz = p.velocityLife.xyz;
+        }
+        writeInstance(outputIndex, p, renderInfo.z, renderInfo.w != 0u);
     }
 }
 }%
@@ -389,16 +412,13 @@ layout(std430) buffer NewControl {
     uint newControl[];
 };
 
-const uint STATE_WORDS = 44u;
-const uint PARTICLE_STATE_START_ROW = 15u;
-
 void main() {
     uint i = ccParticleInvocationIndex();
     if (i >= sizes.y) return;
 
     if (sizes.z != 0u) {
         if (i < sizes.x) {
-            newData[i * STATE_WORDS + PARTICLE_STATE_START_ROW] = oldData[i * STATE_WORDS + PARTICLE_STATE_START_ROW];
+            newData[i * PARTICLE_STATE_WORDS + PARTICLE_STATE_START_ROW] = oldData[i * PARTICLE_STATE_WORDS + PARTICLE_STATE_START_ROW];
         }
         if (i == 0u) {
             uint arc = oldControl[PARTICLE_SIM_CTRL_ARC_TOTAL];
@@ -414,8 +434,8 @@ void main() {
         return;
     }
     if (i < sizes.x) {
-        for (uint word = 0u; word < STATE_WORDS; ++word) {
-            newData[i * STATE_WORDS + word] = oldData[i * STATE_WORDS + word];
+        for (uint word = 0u; word < PARTICLE_STATE_WORDS; ++word) {
+            newData[i * PARTICLE_STATE_WORDS + word] = oldData[i * PARTICLE_STATE_WORDS + word];
         }
     }
     if (i < (sizes.x + 31u) / 32u) {

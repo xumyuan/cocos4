@@ -261,7 +261,7 @@ export default class ParticleSystemRenderer {
     public get simulationBackend (): ParticleSimulationBackend { return this._simulationBackend; }
 
     public set simulationBackend (value: ParticleSimulationBackend) {
-        if (value === this._simulationBackend) return;
+        if (value === this._simulationBackend && !this._processorInitFailed) return;
         if (![ParticleSimulationBackend.Legacy, ParticleSimulationBackend.CPU,
             ParticleSimulationBackend.AnalyticGPU, ParticleSimulationBackend.ComputeGPU].includes(value)) {
             throw new RangeError('Unknown particle simulation backend');
@@ -345,6 +345,7 @@ export default class ParticleSystemRenderer {
     public static SimulationBackend = ParticleSimulationBackend;
 
     private _particleSystem: ParticleSystem = null!;
+    private _processorInitFailed = false;
 
     create (ps: ParticleSystem): void {
         // if particle system is null we run the old routine
@@ -358,23 +359,30 @@ export default class ParticleSystemRenderer {
 
     onInit (ps: ParticleSystem): void {
         this.create(ps);
-        const processor = this._createProcessor();
-        const useGPU = processor instanceof ParticleSystemRendererGPU;
-        if (!this._particleSystem.processor) {
-            this._particleSystem.processor = processor;
-            this._particleSystem.processor.updateAlignSpace(this.alignSpace);
-            this._particleSystem.processor.onInit(ps);
-        } else {
-            errorID(6034);
-        }
-        if (!useGPU) {
-            if (this.particleMaterial && this.particleMaterial.effectName.indexOf('particle-gpu') !== -1) {
-                this.particleMaterial = null;
-                warnID(6035);
+        let processor: ParticleSystemRendererBase;
+        try {
+            processor = this._createProcessor();
+            const useGPU = processor instanceof ParticleSystemRendererGPU;
+            if (!this._particleSystem.processor) {
+                this._particleSystem.processor = processor;
+                this._particleSystem.processor.updateAlignSpace(this.alignSpace);
+                this._particleSystem.processor.onInit(ps);
+            } else {
+                errorID(6034);
             }
-            this.cpuMaterial = this.particleMaterial;
-        } else {
-            this.gpuMaterial = this.particleMaterial;
+            this._processorInitFailed = false;
+            if (!useGPU) {
+                if (this.particleMaterial && this.particleMaterial.effectName.indexOf('particle-gpu') !== -1) {
+                    this.particleMaterial = null;
+                    warnID(6035);
+                }
+                this.cpuMaterial = this.particleMaterial;
+            } else {
+                this.gpuMaterial = this.particleMaterial;
+            }
+        } catch (error) {
+            this._processorInitFailed = !this._particleSystem.processor;
+            throw error;
         }
     }
 
@@ -382,31 +390,37 @@ export default class ParticleSystemRenderer {
         if (!this._particleSystem) {
             return;
         }
-        const processor = this._createProcessor();
-        if (this._particleSystem.processor) {
-            if (this._particleSystem._trailModule) {
-                this._particleSystem._trailModule._detachFromScene();
-                this._particleSystem._trailModule.clear();
-                this._particleSystem._trailModule.destroy();
+        try {
+            const processor = this._createProcessor();
+            if (this._particleSystem.processor) {
+                if (this._particleSystem._trailModule) {
+                    this._particleSystem._trailModule._detachFromScene();
+                    this._particleSystem._trailModule.clear();
+                    this._particleSystem._trailModule.destroy();
+                }
+                this._particleSystem.processor.detachFromScene();
+                this._particleSystem.processor.clear();
+                this._particleSystem.processor.onDestroy();
+                this._particleSystem.processor = null!;
             }
-            this._particleSystem.processor.detachFromScene();
-            this._particleSystem.processor.clear();
-            this._particleSystem.processor.onDestroy();
-            this._particleSystem.processor = null!;
-        }
-        const useGPU = processor instanceof ParticleSystemRendererGPU;
-        this.particleMaterial = useGPU ? this.gpuMaterial : this.cpuMaterial;
-        this._particleSystem.processor = processor;
-        this._particleSystem._shapeModule?.onInit(this._particleSystem);
-        this._particleSystem.processor.updateAlignSpace(this.alignSpace);
-        this._particleSystem.processor.onInit(this._particleSystem);
-        if (processor instanceof ParticleSystemRendererCPU && this._particleSystem._trailModule?.enable) {
-            this._particleSystem._trailModule.onInit(this._particleSystem);
-            this._particleSystem._trailModule.updateMaterial();
-        }
-        (this._particleSystem as any).bindModule();
-        if (!this._particleSystem._resumePendingEnable()) {
-            this._particleSystem.processor.onEnable();
+            const useGPU = processor instanceof ParticleSystemRendererGPU;
+            this.particleMaterial = useGPU ? this.gpuMaterial : this.cpuMaterial;
+            this._particleSystem.processor = processor;
+            this._particleSystem._shapeModule?.onInit(this._particleSystem);
+            this._particleSystem.processor.updateAlignSpace(this.alignSpace);
+            this._particleSystem.processor.onInit(this._particleSystem);
+            this._processorInitFailed = false;
+            if (processor instanceof ParticleSystemRendererCPU && this._particleSystem._trailModule?.enable) {
+                this._particleSystem._trailModule.onInit(this._particleSystem);
+                this._particleSystem._trailModule.updateMaterial();
+            }
+            (this._particleSystem as any).bindModule();
+            if (!this._particleSystem._resumePendingEnable()) {
+                this._particleSystem.processor.onEnable();
+            }
+        } catch (error) {
+            this._processorInitFailed = !this._particleSystem.processor;
+            throw error;
         }
     }
 }

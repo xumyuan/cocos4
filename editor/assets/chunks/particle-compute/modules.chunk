@@ -38,37 +38,28 @@ vec3 ccCurveAxes(uint firstAxis, float time, vec3 randomRatios, uint begin, uint
     return values;
 }
 
-void ccInitializeParticleModules(inout ParticleState p, float loopDelta, float randomRatio) {
-    uint seed = p.identity.x;
-    uint mode = uint(ccParam(PARTICLE_MODULE_RENDER_MODE));
+void ccInitializeParticleModules(inout ParticleState p, uint handle, float loopDelta, float randomRatio) {
+    uint seed = p.colorSeedFlags.z;
 
-    bool size3D = ccParam(PARTICLE_MODULE_START_SIZE_3D) != 0.0;
+    bool size3D = ccParamU(PARTICLE_MODULE_START_SIZE_3D) != 0u;
     vec3 size = ccCurveAxes(PARTICLE_MODULE_START_SIZE_X, loopDelta, vec3(randomRatio), 0u, size3D ? 3u : 1u);
     p.startSize = vec4(size3D ? size : vec3(size.xx, 1.0), 0.0);
     p.size = vec4(p.startSize.xyz, 0.0);
 
-    p.startColor = ccColor(PARTICLE_MODULE_START_COLOR, loopDelta, randomRatio, ccParticleRandomPair(seed ^ p.identity.y));
-    p.color = p.startColor;
+    p.colorSeedFlags.x = ccPackColor(ccColor(PARTICLE_MODULE_START_COLOR, loopDelta, randomRatio, ccParticleRandomPair(seed ^ handle)));
+    p.colorSeedFlags.y = p.colorSeedFlags.x;
 
-    uint firstAxis = ccParam(PARTICLE_MODULE_START_ROTATION_3D) != 0.0 ? 0u : 2u;
+    uint firstAxis = ccParamU(PARTICLE_MODULE_START_ROTATION_3D) != 0u ? 0u : 2u;
     vec3 startEuler = ccCurveAxes(PARTICLE_MODULE_START_ROTATION_X, loopDelta, vec3(randomRatio), firstAxis, 3u);
     p.rotation = vec4(startEuler, 0.0);
-
-    vec3 filtered = startEuler;
-    if (mode == PARTICLE_RENDER_MODE_STRETCHED_BILLBOARD) {
-        filtered = vec3(0.0);
-    } else if (mode == PARTICLE_RENDER_MODE_HORIZONTAL_BILLBOARD || mode == PARTICLE_RENDER_MODE_VERTICAL_BILLBOARD) {
-        filtered.xy = vec2(0.0);
-    }
-    p.startRotation = ccQuaternionFromEuler(filtered);
+    p.startRotation = vec4(0.0, 0.0, 0.0, 1.0);
     p.deltaRotation = vec4(0.0, 0.0, 0.0, 1.0);
-    p.renderVelocity = vec4(p.velocityLife.xyz, 0.0);
 
     // CPU Texture.init runs only when the module is enabled at birth. A fresh
     // Particle otherwise starts with row 0, even if disabled asset tilesY > 1.
     // When enabled, CPU still preselects a row even if randomRow is currently off.
-    if ((uint(ccParam(PARTICLE_MODULE_FLAGS)) & PARTICLE_MODULE_FLAG_TEXTURE) != 0u) {
-        p.startSize.w = floor(ccParticleRandom(seed ^ p.identity.y ^ PARTICLE_TEXTURE_RANDOM_SEED_OFFSET) * ccParam(PARTICLE_MODULE_TILES_Y));
+    if ((ccParamU(PARTICLE_MODULE_FLAGS) & PARTICLE_MODULE_FLAG_TEXTURE) != 0u) {
+        p.startSize.w = floor(ccParticleRandom(seed ^ handle ^ PARTICLE_TEXTURE_RANDOM_SEED_OFFSET) * float(ccParamU(PARTICLE_MODULE_TILES_Y)));
     }
 }
 
@@ -84,7 +75,7 @@ float ccDampen(float velocity, float limitValue, float dampen) {
 #if CC_PARTICLE_HAS_NOISE
 int ccPerm(uint permBase, int i) {
     uint idx = uint(i) & 255u;
-    uint pair = uint(ccParam(permBase + (idx >> 1u)));
+    uint pair = ccParamU(permBase + (idx >> 1u));
     return int((pair >> ((idx & 1u) * 8u)) & 255u);
 }
 
@@ -138,7 +129,7 @@ float ccPerlin(uint permBase, vec3 point) {
 }
 
 float ccOctaveNoise(uint permBase, vec3 point) {
-    uint octaves = uint(ccParam(PARTICLE_MODULE_NOISE_OCTAVES));
+    uint octaves = ccParamU(PARTICLE_MODULE_NOISE_OCTAVES);
     float frequency = ccParam(PARTICLE_MODULE_NOISE_FREQUENCY);
     float amplitude = 1.0;
     float range = 0.0;
@@ -158,10 +149,9 @@ float ccOctaveNoise(uint permBase, vec3 point) {
 }
 #endif
 
-void ccApplyParticleModules(inout ParticleState p, float dt, float systemTime, uint tickId, vec3 gravity) {
-    uint flags = uint(ccParam(PARTICLE_MODULE_FLAGS));
-    uint seed = p.identity.x;
-    uint renderMode = uint(ccParam(PARTICLE_MODULE_RENDER_MODE));
+void ccApplyParticleModules(inout ParticleState p, uint handle, uint flags, float dt, float systemTime, uint tickId, vec3 gravity) {
+    uint seed = p.colorSeedFlags.z;
+    uint renderMode = ccParamU(PARTICLE_MODULE_RENDER_MODE);
     float t = p.velocityLife.w > 0.0 ? 1.0 - p.positionLife.w / p.velocityLife.w : 0.0;
 
     p.velocityLife.xyz += gravity * ccCurve(PARTICLE_MODULE_GRAVITY, t, ccParticlePseudoRandom(seed)) * dt;
@@ -169,7 +159,7 @@ void ccApplyParticleModules(inout ParticleState p, float dt, float systemTime, u
 
     if ((flags & PARTICLE_MODULE_FLAG_SIZE) != 0u) {
         float randomRatio = ccParticlePseudoRandom(seed + PARTICLE_SIZE_RANDOM_SEED_OFFSET);
-        p.size.xyz = p.startSize.xyz * (ccParam(PARTICLE_MODULE_SIZE_AXES) == 0.0
+        p.size.xyz = p.startSize.xyz * (ccParamU(PARTICLE_MODULE_SIZE_AXES) == 0u
             ? vec3(ccCurve(PARTICLE_MODULE_SIZE, t, randomRatio))
             : ccCurveAxes(PARTICLE_MODULE_SIZE_X, t, vec3(randomRatio), 0u, 3u));
     }
@@ -179,9 +169,9 @@ void ccApplyParticleModules(inout ParticleState p, float dt, float systemTime, u
             PARTICLE_MODULE_COLOR,
             t,
             ccParticlePseudoRandom(seed + PARTICLE_COLOR_RANDOM_SEED_OFFSET),
-            ccParticleRandomPair(seed ^ tickId ^ p.identity.y)
+            ccParticleRandomPair(seed ^ tickId ^ handle)
         );
-        p.color = ccByteColor(p.startColor * color);
+        p.colorSeedFlags.y = ccPackColor((ccBytes(p.colorSeedFlags.x) / 255.0) * color);
     }
 
     if ((flags & PARTICLE_MODULE_FLAG_FORCE) != 0u) {
@@ -203,7 +193,7 @@ void ccApplyParticleModules(inout ParticleState p, float dt, float systemTime, u
     if ((flags & PARTICLE_MODULE_FLAG_LIMIT) != 0u) {
         float randomRatio = ccParticlePseudoRandom(seed + PARTICLE_LIMIT_RANDOM_SEED_OFFSET);
         float dampen = ccParam(PARTICLE_MODULE_DAMPEN);
-        if (ccParam(PARTICLE_MODULE_LIMIT_AXES) != 0.0) {
+        if (ccParamU(PARTICLE_MODULE_LIMIT_AXES) != 0u) {
             vec3 limitValue = ccCurveAxes(PARTICLE_MODULE_LIMIT_X, t, vec3(randomRatio), 0u, 3u);
             p.renderVelocity.xyz = vec3(
                 ccDampen(p.renderVelocity.x, limitValue.x, dampen),
@@ -224,7 +214,7 @@ void ccApplyParticleModules(inout ParticleState p, float dt, float systemTime, u
         // CPU defers startRotated until the first animate call. Render mode may
         // have changed since birth while Rotation was disabled; rotation.xyz is
         // still the original (possibly Shape-aligned) start Euler at this point.
-        if ((p.identity.w & 1u) == 0u) {
+        if ((p.colorSeedFlags.w & PARTICLE_STATE_FLAG_ROTATION_INITIALIZED) == 0u) {
             vec3 initialEuler = p.rotation.xyz;
             if (renderMode == PARTICLE_RENDER_MODE_STRETCHED_BILLBOARD) {
                 initialEuler = vec3(0.0);
@@ -232,10 +222,10 @@ void ccApplyParticleModules(inout ParticleState p, float dt, float systemTime, u
                 initialEuler.xy = vec2(0.0);
             }
             p.startRotation = ccQuaternionFromEuler(initialEuler);
-            p.identity.w |= 1u;
+            p.colorSeedFlags.w |= PARTICLE_STATE_FLAG_ROTATION_INITIALIZED;
         }
 
-        bool rotateXY = ccParam(PARTICLE_MODULE_ROTATION_AXES) != 0.0
+        bool rotateXY = ccParamU(PARTICLE_MODULE_ROTATION_AXES) != 0u
             && renderMode != PARTICLE_RENDER_MODE_HORIZONTAL_BILLBOARD && renderMode != PARTICLE_RENDER_MODE_VERTICAL_BILLBOARD;
         vec3 angles = ccCurveAxes(PARTICLE_MODULE_ROTATION_X, t, vec3(randomRatio), rotateXY ? 0u : 2u, 3u);
 
@@ -253,18 +243,18 @@ void ccApplyParticleModules(inout ParticleState p, float dt, float systemTime, u
 
     if ((flags & PARTICLE_MODULE_FLAG_TEXTURE) != 0u) {
         float randomRatio = ccParticlePseudoRandom(seed + PARTICLE_TEXTURE_RANDOM_SEED_OFFSET);
-        float startFrame = ccCurve(PARTICLE_MODULE_START_FRAME, t, randomRatio) / (ccParam(PARTICLE_MODULE_TILES_X) * ccParam(PARTICLE_MODULE_TILES_Y));
+        float startFrame = ccCurve(PARTICLE_MODULE_START_FRAME, t, randomRatio) / (float(ccParamU(PARTICLE_MODULE_TILES_X)) * float(ccParamU(PARTICLE_MODULE_TILES_Y)));
         float f = fract(ccParam(PARTICLE_MODULE_CYCLES) * (ccCurve(PARTICLE_MODULE_FRAME, t, randomRatio) + startFrame));
-        if (ccParam(PARTICLE_MODULE_ANIMATION) == 1.0) {
-            f = ((ccParam(PARTICLE_MODULE_RANDOM_ROW) != 0.0 ? p.startSize.w : ccParam(PARTICLE_MODULE_ROW)) + f) / ccParam(PARTICLE_MODULE_TILES_Y);
+        if (ccParamU(PARTICLE_MODULE_ANIMATION) == 1u) {
+            f = ((ccParamU(PARTICLE_MODULE_RANDOM_ROW) != 0u ? p.startSize.w : ccParam(PARTICLE_MODULE_ROW)) + f) / float(ccParamU(PARTICLE_MODULE_TILES_Y));
         }
         p.renderVelocity.w = f;
     }
 
 #if CC_PARTICLE_HAS_NOISE
     if ((flags & PARTICLE_MODULE_FLAG_NOISE) != 0u) {
-        uint permBase = uint(ccParam(PARTICLE_MODULE_NOISE_PERM));
-        uint key = ccParticleHash(seed ^ ccParticleHash(p.identity.y) ^ ccParticleHash(tickId));
+        uint permBase = ccParamU(PARTICLE_MODULE_NOISE_PERM);
+        uint key = ccParticleHash(seed ^ ccParticleHash(handle) ^ ccParticleHash(tickId));
         vec3 point = p.positionLife.xyz + vec3(ccParticleRandom(key), ccParticleRandom(key + 1u), ccParticleRandom(key + 2u));
         vec3 speed = ccParam3(PARTICLE_MODULE_NOISE_SPEED) * systemTime;
         uint axisCount = permBase > 0u ? 3u : 0u;

@@ -26,18 +26,27 @@ const _gravityVec = new Vec3();
 const _gravityMatrix = new Mat4();
 const INITIAL_CAPACITY = 64;
 const DRAIN_POLL_INTERVAL = 15;
+const MAX_BIRTH_BATCHES = 1024;
 
 /** GPU time values are f32; anything that overflows or is NaN becomes 0. */
 function finiteF32 (value: number): number {
     return Number.isFinite(Math.fround(value)) ? value : 0;
 }
 
-function sameModuleData (previous: Float32Array, next: Float32Array): boolean {
+function sameModuleData (previous: Uint32Array, next: Uint32Array): boolean {
     if (previous.length !== next.length) return false;
 
-    // The compiler rejects non-finite values. Object.is also distinguishes signed zero.
     for (let i = 0; i < next.length; ++i) {
-        if (!Object.is(previous[i], next[i])) return false;
+        if (previous[i] !== next[i]) return false;
+    }
+    return true;
+}
+
+function sameBirthData (previous: Float32Array, next: Float32Array): boolean {
+    if (previous.length !== next.length) return false;
+
+    for (let i = 0; i < next.length; ++i) {
+        if (previous[i] !== next[i]) return false;
     }
     return true;
 }
@@ -214,19 +223,16 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         }
         if (this._renderInfo!.mesh) {
             const format = this._renderInfo!.mesh.readAttributeFormat(0, AttributeName.ATTR_COLOR);
+            let type = Format.RGBA8;
             if (format) {
-                let type = Format.RGBA8;
                 for (let i = 0; i < FormatInfos.length; ++i) {
                     if (FormatInfos[i].name === format.name) {
                         type = i;
                         break;
                     }
                 }
-                this._vertAttrs[7] = createAttribute(ATTR_COLOR1, type, true, !this._useInstance ? 0 : 1);
-            } else { // mesh without vertex color
-                const type = Format.RGBA8;
-                this._vertAttrs[7] = createAttribute(ATTR_COLOR1, type, true, !this._useInstance ? 0 : 1);
             }
+            this._vertAttrs[7] = createAttribute(ATTR_COLOR1, type, true, 1);
         }
     }
 
@@ -309,7 +315,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
                 this._defines[CC_USE_EMBEDDED_ALPHA] = true;
             }
             Vec4.copy(this._tmp_velLenScale, vlenScale); // fix textureModule switch bug
-            Vec2.set(this._tmp_velLenScale, textureModule.numTilesX, textureModule.numTilesY);
+            Vec2.set(this._tmp_velLenScale, Math.max(1, textureModule.numTilesX), Math.max(1, textureModule.numTilesY));
             pass.setUniform(this._uLenHandle, this._tmp_velLenScale);
         } else {
             pass.setUniform(this._uLenHandle, vlenScale);
@@ -342,6 +348,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     private _maxCapacity = INITIAL_CAPACITY;
     private readonly _lifetimeWindow = new ParticleLifetimeWindow();
     private readonly _births: ParticleComputeBirthBatch[] = [];
+    private _birthOverflowWarned = false;
     private _mayHaveParticles = false;
     private _lastCount = 0;
     private _countValid = true;
@@ -356,7 +363,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     private readonly _gravityComponents: [number, number, number] = [0, -9.8, 0];
     private readonly _moduleTracker = new ParticleComputeModuleConfigTracker();
     private readonly _moduleOptions = { renderMode: ParticleRenderMode.Billboard, trimCurveDomain: true };
-    private _compiledModuleData: Float32Array | null = null;
+    private _compiledModuleData: Uint32Array | null = null;
 
     public constructor (info: ParticleSystemRenderer) {
         super(info);
@@ -448,10 +455,20 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         const ps = this._particleSystem;
         if (!ps || count <= 0 || ps.capacity === 0) return true;
 
-        if (this._births.length >= 1024) {
-            throw new RangeError('Too many particle emission batches before a simulation update');
+        const batch = compileParticleComputeBirth(ps, Math.ceil(count), dt);
+        const last = this._births.length > 0 ? this._births[this._births.length - 1] : null;
+        if (last && sameBirthData(last.data, batch.data)) {
+            this._births[this._births.length - 1] = { count: last.count + batch.count, data: last.data };
+        } else if (this._births.length >= MAX_BIRTH_BATCHES) {
+            if (!this._birthOverflowWarned) {
+                this._birthOverflowWarned = true;
+                warn('Too many particle emission batches before a simulation update; dropping extra batches.');
+            }
+            return true;
+        } else {
+            this._births.push(batch);
         }
-        this._births.push(compileParticleComputeBirth(ps, Math.ceil(count), dt));
+
         this._birthRevision++;
         this._mayHaveParticles = true;
         this._countValid = false;
@@ -529,6 +546,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
             this._committedBirthRevision = this._birthRevision;
         }
         this._births.length = 0;
+        this._birthOverflowWarned = false;
         this._bindState();
         if (model?.dynamicVertices) {
             model.markRendered();
@@ -636,7 +654,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         }
     }
 
-    private _getModuleData (ps: ParticleSystem): Float32Array {
+    private _getModuleData (ps: ParticleSystem): Uint32Array {
         this._moduleOptions.renderMode = ps.renderer.renderMode;
         this._moduleOptions.trimCurveDomain = ps.renderer.trimCurveDomain;
         const previous = this._compiledModuleData;
@@ -749,6 +767,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         this._epoch++;
         this._pollPending = false;
         this._births.length = 0;
+        this._birthOverflowWarned = false;
         if (this._model) {
             this._model.clear();
             this._model.enabled = false;

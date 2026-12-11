@@ -380,7 +380,7 @@ export default class ParticleComputeModel extends ParticleBatchModel {
         };
         try {
             const dynamicBuffer = create(
-                BufferUsageBit.STORAGE | BufferUsageBit.VERTEX | BufferUsageBit.TRANSFER_SRC,
+                BufferUsageBit.STORAGE | BufferUsageBit.VERTEX,
                 Math.max(1, this._computeCapacity) * dynamicStride,
                 dynamicStride,
             );
@@ -388,7 +388,7 @@ export default class ParticleComputeModel extends ParticleBatchModel {
             staticBuffer.update(vertices);
             const indexBuffer = create(BufferUsageBit.INDEX, indices.byteLength, indexStride);
             indexBuffer.update(indices);
-            const argumentsBuffer = create(BufferUsageBit.STORAGE | BufferUsageBit.INDIRECT | BufferUsageBit.TRANSFER_SRC, 20, 20);
+            const argumentsBuffer = create(BufferUsageBit.STORAGE | BufferUsageBit.INDIRECT, 20, 20);
             argumentsBuffer.update(new Uint32Array(5));
             nextSubMesh = new RenderingSubMesh(
                 [dynamicBuffer, staticBuffer],

@@ -22,7 +22,6 @@ export const ComputeBirthOffset = {
     SPHERICAL_DIRECTION_AMOUNT: 12,
     ALIGN_TO_DIRECTION: 13,
     WORLD_SPACE: 14,
-    RENDER_MODE: 15,
     SCALE: 16,
     TIME: 19,
     POSITION: 20,
@@ -62,7 +61,6 @@ export function compileParticleComputeBirth (ps: ParticleSystem, count: number, 
     data[offsets.NORMALIZED_TIME] = ps.duration > 0 ? (ps.time % ps.duration) / ps.duration : 0;
     data[offsets.SHAPE_ENABLED] = shape?.enable ? 1 : 0;
     data[offsets.WORLD_SPACE] = world ? 1 : 0;
-    data[offsets.RENDER_MODE] = ps.renderer.renderMode;
     data[offsets.TIME] = ps.time;
 
     const shapeRotation = new Quat();

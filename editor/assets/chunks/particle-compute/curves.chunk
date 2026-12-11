@@ -1,16 +1,12 @@
 // Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
-float ccModuleData(uint index);
+uint ccParamU(uint offset);
 
 float ccParam(uint offset) {
-    return ccModuleData(offset);
+    return uintBitsToFloat(ccParamU(offset));
 }
 
 vec3 ccParam3(uint offset) {
     return vec3(ccParam(offset), ccParam(offset + 1u), ccParam(offset + 2u));
-}
-
-vec4 ccParam4(uint offset) {
-    return vec4(ccParam(offset), ccParam(offset + 1u), ccParam(offset + 2u), ccParam(offset + 3u));
 }
 
 const uint RAND_PERIOD = 233280u;
@@ -38,80 +34,153 @@ vec2 ccParticleRandomPair(uint seed) {
     return vec2(ccParticleRandom(seed), ccParticleRandom(seed ^ GOLDEN_RATIO));
 }
 
-float ccCurve(uint headerOffset, float time, float randomRatio) {
-    uint descriptor = uint(ccParam(headerOffset));
-    uint a = uint(ccParam(descriptor + PARTICLE_SCALAR_LOW));
-    uint b = uint(ccParam(descriptor + PARTICLE_SCALAR_HIGH));
-    uint count = uint(ccParam(descriptor + PARTICLE_SCALAR_COUNT));
-    if (count <= 1u) {
-        float low = ccParam(a);
-        return a == b ? low : mix(low, ccParam(b), randomRatio);
+uint ccCurveSegment(float t, uint knots, uint count) {
+    uint lo = 0u;
+    uint hi = count - 1u;
+    if (count <= 8u) {
+        for (uint k = 1u; k < count; ++k) {
+            lo += uint(t >= ccParam(knots + k));
+        }
+        return lo;
     }
 
-    float minTime = ccParam(descriptor + PARTICLE_SCALAR_MIN_TIME);
-    float invRange = ccParam(descriptor + PARTICLE_SCALAR_INV_RANGE);
-    float u = clamp((time - minTime) * invRange, 0.0, 1.0);
-    float at = u * float(count - 1u);
-    uint lo = uint(floor(at));
-    uint hi = uint(ceil(at));
-    float frac = fract(at);
-    float low = mix(ccParam(a + lo), ccParam(a + hi), frac);
-    if (a == b) return low;
-
-    float high = mix(ccParam(b + lo), ccParam(b + hi), frac);
-    return mix(low, high, randomRatio);
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1u;
+        if (t >= ccParam(knots + mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    return lo;
 }
 
-vec4 ccByteColor(vec4 value) {
-    return roundEven(clamp(value, 0.0, 1.0) * 255.0) / 255.0;
+float ccFoldCurveTime(float t, float first, float span, uint mode) {
+    if (mode == PARTICLE_SCALAR_WRAP_LOOP) return first + mod(t - first, span);
+
+    float p = mod(t - first, 2.0 * span);
+    return first + (p <= span ? p : 2.0 * span - p);
 }
 
-vec4 ccUnpackColorLut(uint base, uint index) {
-    uint at = base + index * PARTICLE_COLOR_LUT_WORDS;
-    uint rg = uint(ccParam(at + PARTICLE_COLOR_LUT_RG));
-    uint ba = uint(ccParam(at + PARTICLE_COLOR_LUT_BA));
-    return vec4(
-        float(rg & 255u),
-        float((rg >> 8u) & 255u),
-        float(ba & 255u),
-        float((ba >> 8u) & 255u)
-    ) / 255.0;
+float ccScalar(uint desc, float time) {
+    uint header = ccParamU(desc);
+    uint tier = header & 3u;
+    uint p = desc + 1u;
+    if (tier == PARTICLE_SCALAR_TIER_CONST) return ccParam(p);
+
+    uint count = (header >> PARTICLE_SCALAR_HEADER_COUNT_SHIFT) & PARTICLE_SCALAR_HEADER_COUNT_MASK;
+    uint pre = (header >> PARTICLE_SCALAR_HEADER_PRE_SHIFT) & 3u;
+    uint post = (header >> PARTICLE_SCALAR_HEADER_POST_SHIFT) & 3u;
+    if ((pre | post) != 0u) {
+        float first = ccParam(p);
+        float last = ccParam(p + 1u);
+        if (pre != 0u && time < first) {
+            time = ccFoldCurveTime(time, first, last - first, pre);
+        } else if (post != 0u && time > last) {
+            time = ccFoldCurveTime(time, first, last - first, post);
+        }
+        p += 2u;
+    }
+    if (tier == PARTICLE_SCALAR_TIER_LUT) {
+        float u = clamp((time - ccParam(p + PARTICLE_SCALAR_LUT_MIN)) * ccParam(p + PARTICLE_SCALAR_LUT_INV_RANGE), 0.0, 1.0);
+        float at = u * float(count - 1u);
+        uint lo = min(uint(at), count - 2u);
+        uint samples = p + PARTICLE_SCALAR_LUT_SAMPLES + lo;
+        return mix(ccParam(samples), ccParam(samples + 1u), at - float(lo));
+    }
+
+    float first = ccParam(p + PARTICLE_PIECEWISE_MIN);
+    float last = ccParam(p + PARTICLE_PIECEWISE_MAX);
+    uint knots = p + PARTICLE_PIECEWISE_KNOTS;
+    uint inv = knots + count;
+    uint coeffs = inv + count;
+    float t = clamp(time, first, last);
+    uint seg = ccCurveSegment(t, knots, count);
+    uint c = coeffs + 4u * seg;
+    float u = clamp((t - ccParam(knots + seg)) * ccParam(inv + seg), 0.0, 1.0);
+    float value = ((ccParam(c + 3u) * u + ccParam(c + 2u)) * u + ccParam(c + 1u)) * u + ccParam(c);
+    return time >= last ? ccParam(p + PARTICLE_PIECEWISE_END) : value;
 }
 
-vec4 ccSampleColorLut(uint base, uint count, float time) {
-    if (count <= 1u) return ccUnpackColorLut(base, 0u);
-
-    float at = clamp(time, 0.0, 1.0) * float(count - 1u);
-    uint lo = uint(floor(at));
-    uint hi = uint(ceil(at));
-    return ccByteColor(mix(ccUnpackColorLut(base, lo), ccUnpackColorLut(base, hi), fract(at)));
+float ccCurve(uint slot, float time, float ratio) {
+    uint pair = ccParamU(slot);
+    float low = ccScalar(ccParamU(pair + PARTICLE_SCALAR_LOW), time);
+    uint high = ccParamU(pair + PARTICLE_SCALAR_HIGH);
+    return high == 0u ? low : mix(low, ccScalar(high, time), ratio);
 }
 
-vec4 ccColor(uint headerOffset, float time, float ratio, vec2 randomValues) {
-    uint descriptor = uint(ccParam(headerOffset));
-    uint mode = uint(ccParam(descriptor + PARTICLE_COLOR_MODE));
-    uint first = uint(ccParam(descriptor + PARTICLE_COLOR_FIRST));
-    uint second = uint(ccParam(descriptor + PARTICLE_COLOR_SECOND));
-    if (mode == PARTICLE_COLOR_MODE_COLOR) return ccParam4(first);
-    if (mode == PARTICLE_COLOR_MODE_TWO_COLORS) return ccByteColor(mix(ccParam4(first), ccParam4(second), ratio));
+vec4 ccBytes(uint word) {
+    return vec4(uvec4(word, word >> 8u, word >> 16u, word >> 24u) & uvec4(255u));
+}
+
+uint ccPackColor(vec4 value) {
+    uvec4 c = uvec4(roundEven(clamp(value, 0.0, 1.0) * 255.0));
+    return c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
+}
+
+vec3 ccChannelValue(uint offset, bool alpha) {
+    return alpha ? vec3(ccParam(offset)) : ccBytes(ccParamU(offset)).rgb;
+}
+
+vec3 ccGradientChannel(uint base, float t, bool alpha) {
+    uint channelHeader = ccParamU(base + PARTICLE_GRADIENT_CHANNEL_META);
+    float first = ccParam(base + PARTICLE_GRADIENT_CHANNEL_FIRST);
+    float last = ccParam(base + PARTICLE_GRADIENT_CHANNEL_LAST);
+    vec3 endValue = ccChannelValue(base + PARTICLE_GRADIENT_CHANNEL_LAST_VALUE, alpha);
+    if ((channelHeader >> 16u) != 0u) return endValue;
+
+    if (t >= first && t < last) {
+        uint count = channelHeader & 255u;
+        uint knots = base + PARTICLE_GRADIENT_CHANNEL_KNOTS;
+        uint inv = knots + count;
+        uint left = inv + count;
+        uint right = left + count;
+        uint seg = ccCurveSegment(t, knots, count);
+        float u = clamp((t - ccParam(knots + seg)) * ccParam(inv + seg), 0.0, 1.0);
+        return mix(ccChannelValue(left + seg, alpha), ccChannelValue(right + seg, alpha), u);
+    }
+    if (abs(t - last) <= 1e-6) return endValue;
+
+    if (t < first) {
+        return ccChannelValue(base + PARTICLE_GRADIENT_CHANNEL_FIRST_VALUE, alpha) * t * ccParam(base + PARTICLE_GRADIENT_CHANNEL_INV_FIRST);
+    }
+    return endValue * (1.0 - (t - last) * ccParam(base + PARTICLE_GRADIENT_CHANNEL_INV_TAIL));
+}
+
+vec4 ccGradient(uint desc, float t) {
+    if (ccParamU(desc + PARTICLE_GRADIENT_FLAGS) != 0u) {
+        uint count = ccParamU(desc + PARTICLE_GRADIENT_LUT_COUNT);
+        float at = clamp(t, 0.0, 1.0) * float(count - 1u);
+        uint lo = min(uint(at), count - 2u);
+        uint base = desc + PARTICLE_GRADIENT_LUT_DATA + lo;
+        return roundEven(mix(ccBytes(ccParamU(base)), ccBytes(ccParamU(base + 1u)), at - float(lo)));
+    }
+
+    vec3 rgb = ccGradientChannel(ccParamU(desc + PARTICLE_GRADIENT_RGB), t, false);
+    float alpha = ccGradientChannel(ccParamU(desc + PARTICLE_GRADIENT_ALPHA), t, true).x;
+    return roundEven(clamp(vec4(rgb, alpha), 0.0, 255.0));
+}
+
+vec4 ccColor(uint slot, float time, float ratio, vec2 randomValues) {
+    uint desc = ccParamU(slot);
+    uint mode = ccParamU(desc + PARTICLE_COLOR_MODE);
+    uint first = ccParamU(desc + PARTICLE_COLOR_FIRST);
+    uint second = ccParamU(desc + PARTICLE_COLOR_SECOND);
+    if (mode == PARTICLE_COLOR_MODE_COLOR) return ccBytes(first) / 255.0;
+    if (mode == PARTICLE_COLOR_MODE_TWO_COLORS) return roundEven(mix(ccBytes(first), ccBytes(second), ratio)) / 255.0;
 
     if (mode == PARTICLE_COLOR_MODE_RANDOM_COLOR) {
-        uint colors = uint(ccParam(first + PARTICLE_GRADIENT_COLORS));
-        uint nc = uint(ccParam(first + PARTICLE_GRADIENT_COLOR_COUNT));
-        uint alphas = uint(ccParam(first + PARTICLE_GRADIENT_ALPHAS));
-        uint na = uint(ccParam(first + PARTICLE_GRADIENT_ALPHA_COUNT));
-        uint c = min(uint(randomValues.x * float(nc)), nc - 1u);
-        uint a = min(uint(randomValues.y * float(na)), na - 1u);
-        vec3 rgb = ccParam3(colors + c * PARTICLE_GRADIENT_KEY_COLOR_WORDS);
-        float alpha = ccParam(alphas + a * PARTICLE_GRADIENT_KEY_ALPHA_WORDS);
-        return ccByteColor(vec4(rgb, alpha));
+        uint nc = ccParamU(first + PARTICLE_RANDOM_GRADIENT_COLOR_COUNT);
+        uint na = ccParamU(first + PARTICLE_RANDOM_GRADIENT_ALPHA_COUNT);
+        uint rgb = ccParamU(first + PARTICLE_RANDOM_GRADIENT_COLORS) + min(uint(randomValues.x * float(nc)), nc - 1u);
+        uint alpha = ccParamU(first + PARTICLE_RANDOM_GRADIENT_ALPHAS) + min(uint(randomValues.y * float(na)), na - 1u);
+        return vec4(ccBytes(ccParamU(rgb)).rgb, float(ccParamU(alpha))) / 255.0;
     }
 
-    uint lutCount = uint(ccParam(descriptor + PARTICLE_COLOR_LUT_COUNT));
-    float gradientTime = mod(time, 1.000001);
-    vec4 firstColor = ccSampleColorLut(first, lutCount, gradientTime);
-    if (mode != PARTICLE_COLOR_MODE_TWO_GRADIENTS) return firstColor;
-
-    vec4 secondColor = ccSampleColorLut(second, lutCount, gradientTime);
-    return ccByteColor(mix(firstColor, secondColor, ratio));
+    float t = mod(time, 1.000001);
+    vec4 low = ccGradient(first, t);
+    if (mode == PARTICLE_COLOR_MODE_TWO_GRADIENTS && second != 0u) {
+        low = roundEven(mix(low, ccGradient(second, t), ratio));
+    }
+    return low / 255.0;
 }

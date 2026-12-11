@@ -1,15 +1,16 @@
 /* Copyright (c) 2026 Xiamen Yaji Software Co., Ltd. */
 
+import { floatWord } from './particle-compute-curve-layout';
 import { ParticleRenderMode } from '../enum';
 import type { ParticleSystem } from '../particle-system';
 import {
     ComputeScalar, ParticleComputeCurvePackOptions,
-    PARTICLE_COMPUTE_MODULE_HEADER_FLOATS, ParticleComputeCurvePacker,
+    PARTICLE_COMPUTE_MODULE_HEADER_WORDS, ParticleComputeCurvePacker,
 } from './particle-compute-curves';
 
 export { ParticleComputeCurvePacker } from './particle-compute-curves';
 
-/** Float offsets in the fixed header. Values are pointers into the same float buffer where noted. */
+/** Word offsets in the module header. Curve slots contain word offsets into this buffer. */
 export const ComputeModuleOffset = {
     FLAGS: 0,
     RENDER_MODE: 1,
@@ -106,7 +107,7 @@ export interface ParticleComputeModuleOptions extends ParticleComputeCurvePackOp
 }
 
 export interface CompiledParticleComputeModules {
-    readonly data: Float32Array;
+    readonly data: Uint32Array;
     readonly flags: number;
     readonly samples: number;
 }
@@ -123,7 +124,7 @@ export function compileParticleComputeModules (
     source: ParticleComputeModuleSource = {},
     options: ParticleComputeModuleOptions = {},
 ): CompiledParticleComputeModules {
-    const packer = new ParticleComputeCurvePacker(PARTICLE_COMPUTE_MODULE_HEADER_FLOATS, options);
+    const packer = new ParticleComputeCurvePacker(PARTICLE_COMPUTE_MODULE_HEADER_WORDS, options);
     const moduleData = packer.values;
     const offsets = ComputeModuleOffset;
 
@@ -166,9 +167,9 @@ export function compileParticleComputeModules (
         flags |= ComputeModuleFlag.NOISE;
     }
 
-    if (texture && (!Number.isInteger(texture.numTilesX) || texture.numTilesX < 1
-        || !Number.isInteger(texture.numTilesY) || texture.numTilesY < 1)) {
-        throw new RangeError('Enabled texture animation requires positive integer tile counts');
+    if (texture && (!Number.isInteger(texture.numTilesX) || texture.numTilesX < 0
+        || !Number.isInteger(texture.numTilesY) || texture.numTilesY < 0)) {
+        throw new RangeError('Enabled texture animation requires non-negative integer tile counts');
     }
 
     moduleData[offsets.FLAGS] = flags;
@@ -176,13 +177,13 @@ export function compileParticleComputeModules (
     moduleData[offsets.SIZE_AXES] = size?.separateAxes ? 1 : 0;
     moduleData[offsets.LIMIT_AXES] = limit?.separateAxes ? 1 : 0;
     moduleData[offsets.ROTATION_AXES] = rotation?.separateAxes ? 1 : 0;
-    moduleData[offsets.DAMPEN] = limit?.dampen ?? 0;
+    moduleData[offsets.DAMPEN] = floatWord(limit?.dampen ?? 0);
     moduleData[offsets.TILES_X] = Math.max(1, texture?.numTilesX ?? 1);
     moduleData[offsets.TILES_Y] = Math.max(1, texture?.numTilesY ?? 1);
     moduleData[offsets.ANIMATION] = texture?.animation ?? 0;
     moduleData[offsets.RANDOM_ROW] = texture?.randomRow ? 1 : 0;
-    moduleData[offsets.ROW] = texture?.rowIndex ?? 0;
-    moduleData[offsets.CYCLES] = texture?.cycleCount ?? 1;
+    moduleData[offsets.ROW] = floatWord(texture?.rowIndex ?? 0);
+    moduleData[offsets.CYCLES] = floatWord(texture?.cycleCount ?? 1);
     moduleData[offsets.START_SIZE_3D] = source.startSize3D ? 1 : 0;
     moduleData[offsets.START_ROTATION_3D] = source.startRotation3D ? 1 : 0;
 
@@ -218,16 +219,16 @@ export function compileParticleComputeModules (
     scalar(offsets.START_SPEED, source.startSpeed, 1);
     scalar(offsets.START_LIFE, source.startLifetime, 1);
 
-    moduleData[offsets.NOISE_STRENGTH] = noise?.strengthX ?? 0;
-    moduleData[offsets.NOISE_STRENGTH + 1] = noise?.strengthY ?? 0;
-    moduleData[offsets.NOISE_STRENGTH + 2] = noise?.strengthZ ?? 0;
-    moduleData[offsets.NOISE_SPEED] = noise?.noiseSpeedX ?? 0;
-    moduleData[offsets.NOISE_SPEED + 1] = noise?.noiseSpeedY ?? 0;
-    moduleData[offsets.NOISE_SPEED + 2] = noise?.noiseSpeedZ ?? 0;
-    moduleData[offsets.NOISE_FREQUENCY] = noise?.noiseFrequency ?? 1;
+    moduleData[offsets.NOISE_STRENGTH] = floatWord(noise?.strengthX ?? 0);
+    moduleData[offsets.NOISE_STRENGTH + 1] = floatWord(noise?.strengthY ?? 0);
+    moduleData[offsets.NOISE_STRENGTH + 2] = floatWord(noise?.strengthZ ?? 0);
+    moduleData[offsets.NOISE_SPEED] = floatWord(noise?.noiseSpeedX ?? 0);
+    moduleData[offsets.NOISE_SPEED + 1] = floatWord(noise?.noiseSpeedY ?? 0);
+    moduleData[offsets.NOISE_SPEED + 2] = floatWord(noise?.noiseSpeedZ ?? 0);
+    moduleData[offsets.NOISE_FREQUENCY] = floatWord(noise?.noiseFrequency ?? 1);
     moduleData[offsets.NOISE_OCTAVES] = 1;
-    moduleData[offsets.NOISE_MULTIPLIER] = noise?.octaveMultiplier ?? 0.5;
-    moduleData[offsets.NOISE_SCALE] = noise?.octaveScale ?? 2;
+    moduleData[offsets.NOISE_MULTIPLIER] = floatWord(noise?.octaveMultiplier ?? 0.5);
+    moduleData[offsets.NOISE_SCALE] = floatWord(noise?.octaveScale ?? 2);
 
     if (noise) {
         const octaves = noise.octaves ?? 1;
@@ -239,11 +240,9 @@ export function compileParticleComputeModules (
         moduleData[offsets.NOISE_PERM] = packer.append(NOISE_PERMUTATION_PAIRS);
     }
 
-    const data = packer.finish();
-
-    if (data.some((value) => !Number.isFinite(value))) {
+    if (moduleData.some((value) => !Number.isInteger(value) || value < 0 || value > 0xffffffff)) {
         throw new RangeError('Particle module parameters must be finite');
     }
 
-    return { data, flags, samples: packer.samples };
+    return { data: packer.finish(), flags, samples: packer.samples };
 }

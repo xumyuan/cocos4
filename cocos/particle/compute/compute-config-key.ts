@@ -324,9 +324,6 @@ export class ParticleComputeModuleConfigTracker extends ConfigSnapshot {
             this.value(noise.octaves);
             this.value(noise.octaveMultiplier);
             this.value(noise.octaveScale);
-            this.value(noise.remapX);
-            this.value(noise.remapY);
-            this.value(noise.remapZ);
         }
 
         return this.end();

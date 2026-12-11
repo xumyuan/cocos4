@@ -5,7 +5,7 @@ import {
     BufferInfo, BufferUsageBit, CommandBuffer, CommandBufferInfo, DescriptorSetInfo,
     Device, DispatchInfo, MemoryUsageBit, PipelineBindPoint, PipelineState, PipelineStateInfo,
 } from '../../gfx';
-import type { Buffer, DescriptorSetLayout, Shader, ShaderInfo } from '../../gfx';
+import type { Buffer, DescriptorSet, DescriptorSetLayout, Shader, ShaderInfo } from '../../gfx';
 import type { MacroRecord } from '../../render-scene/core/pass-utils';
 import type { ComputeCommand } from '../../rendering/custom/executor';
 import type { ProgramLibrary } from '../../rendering/custom/private';
@@ -21,7 +21,9 @@ export const ComputeDrawOffset = {
 
 // Match local_size_x and the ParticleState layout in the compute shaders.
 export const PARTICLE_COMPUTE_WORKGROUP_SIZE = 64;
-export const PARTICLE_COMPUTE_STATE_STRIDE = 176;
+export const ComputeStateOffset = { START_ROW: 15, WORDS: 36 } as const;
+export const ComputeStateFlag = { ROTATION_INITIALIZED: 1, SEPARATE_VELOCITY: 2 } as const;
+export const PARTICLE_COMPUTE_STATE_STRIDE = ComputeStateOffset.WORDS * Uint32Array.BYTES_PER_ELEMENT;
 
 /** Particle handles, counters and shader array indices use unsigned 32-bit values. */
 export function validateParticleComputeCapacity (capacity: number): void {
@@ -283,8 +285,9 @@ export function migrateParticleBuffers (
         params.byteLength,
         params.byteLength,
     ));
-    const set = device.createDescriptorSet(new DescriptorSetInfo(layout.setLayout));
+    let set: DescriptorSet | null = null;
     try {
+        set = device.createDescriptorSet(new DescriptorSetInfo(layout.setLayout));
         ubo.update(params);
         set.bindBuffer(layout.bindings.ResizeParams, ubo);
         for (const name of names) {
@@ -299,12 +302,13 @@ export function migrateParticleBuffers (
             info,
         }]);
     } catch (error) {
-        set.destroy();
+        set?.destroy();
         ubo.destroy();
         throw error;
     }
+    const submittedSet = set;
     afterParticleComputeSubmit(device, group, () => {
-        set.destroy();
+        submittedSet.destroy();
         ubo.destroy();
     });
 }

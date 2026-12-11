@@ -80,7 +80,6 @@ const uint PARTICLE_BIRTH_RANDOM_POSITION_AMOUNT = 11u;
 const uint PARTICLE_BIRTH_SPHERICAL_DIRECTION_AMOUNT = 12u;
 const uint PARTICLE_BIRTH_ALIGN_TO_DIRECTION = 13u;
 const uint PARTICLE_BIRTH_WORLD_SPACE = 14u;
-const uint PARTICLE_BIRTH_RENDER_MODE = 15u;
 const uint PARTICLE_BIRTH_SCALE = 16u;
 const uint PARTICLE_BIRTH_TIME = 19u;
 const uint PARTICLE_BIRTH_POSITION = 20u;
@@ -110,28 +109,54 @@ const uint PARTICLE_SIM_CTRL_HEADER_WORDS = 17u;
 
 const uint PARTICLE_SCALAR_LOW = 0u;
 const uint PARTICLE_SCALAR_HIGH = 1u;
-const uint PARTICLE_SCALAR_COUNT = 2u;
-const uint PARTICLE_SCALAR_MIN_TIME = 3u;
-const uint PARTICLE_SCALAR_INV_RANGE = 4u;
-const uint PARTICLE_SCALAR_WORDS = 5u;
+const uint PARTICLE_SCALAR_WORDS = 2u;
+
+const uint PARTICLE_SCALAR_TIER_CONST = 0u;
+const uint PARTICLE_SCALAR_TIER_PIECEWISE = 1u;
+const uint PARTICLE_SCALAR_TIER_LUT = 2u;
+
+const uint PARTICLE_SCALAR_WRAP_NONE = 0u;
+const uint PARTICLE_SCALAR_WRAP_LOOP = 1u;
+const uint PARTICLE_SCALAR_WRAP_PING_PONG = 2u;
+
+const uint PARTICLE_SCALAR_HEADER_PRE_SHIFT = 2u;
+const uint PARTICLE_SCALAR_HEADER_POST_SHIFT = 4u;
+const uint PARTICLE_SCALAR_HEADER_COUNT_SHIFT = 6u;
+const uint PARTICLE_SCALAR_HEADER_COUNT_MASK = 8191u;
+
+const uint PARTICLE_PIECEWISE_MIN = 0u;
+const uint PARTICLE_PIECEWISE_MAX = 1u;
+const uint PARTICLE_PIECEWISE_END = 2u;
+const uint PARTICLE_PIECEWISE_KNOTS = 3u;
+
+const uint PARTICLE_SCALAR_LUT_MIN = 0u;
+const uint PARTICLE_SCALAR_LUT_INV_RANGE = 1u;
+const uint PARTICLE_SCALAR_LUT_SAMPLES = 2u;
 
 const uint PARTICLE_COLOR_MODE = 0u;
 const uint PARTICLE_COLOR_FIRST = 1u;
 const uint PARTICLE_COLOR_SECOND = 2u;
-const uint PARTICLE_COLOR_LUT_COUNT = 3u;
-const uint PARTICLE_COLOR_LUT_RG = 0u;
-const uint PARTICLE_COLOR_LUT_BA = 1u;
-const uint PARTICLE_COLOR_LUT_WORDS = 2u;
 const uint PARTICLE_COLOR_WORDS = 4u;
 
-const uint PARTICLE_GRADIENT_COLORS = 0u;
-const uint PARTICLE_GRADIENT_COLOR_COUNT = 1u;
-const uint PARTICLE_GRADIENT_ALPHAS = 2u;
-const uint PARTICLE_GRADIENT_ALPHA_COUNT = 3u;
-const uint PARTICLE_GRADIENT_WORDS = 4u;
+const uint PARTICLE_RANDOM_GRADIENT_COLORS = 0u;
+const uint PARTICLE_RANDOM_GRADIENT_COLOR_COUNT = 1u;
+const uint PARTICLE_RANDOM_GRADIENT_ALPHAS = 2u;
+const uint PARTICLE_RANDOM_GRADIENT_ALPHA_COUNT = 3u;
 
-const uint PARTICLE_GRADIENT_KEY_ALPHA_WORDS = 1u;
-const uint PARTICLE_GRADIENT_KEY_COLOR_WORDS = 3u;
+const uint PARTICLE_GRADIENT_FLAGS = 0u;
+const uint PARTICLE_GRADIENT_RGB = 1u;
+const uint PARTICLE_GRADIENT_ALPHA = 2u;
+const uint PARTICLE_GRADIENT_LUT_COUNT = 1u;
+const uint PARTICLE_GRADIENT_LUT_DATA = 2u;
+
+const uint PARTICLE_GRADIENT_CHANNEL_META = 0u;
+const uint PARTICLE_GRADIENT_CHANNEL_FIRST = 1u;
+const uint PARTICLE_GRADIENT_CHANNEL_LAST = 2u;
+const uint PARTICLE_GRADIENT_CHANNEL_FIRST_VALUE = 3u;
+const uint PARTICLE_GRADIENT_CHANNEL_LAST_VALUE = 4u;
+const uint PARTICLE_GRADIENT_CHANNEL_INV_FIRST = 5u;
+const uint PARTICLE_GRADIENT_CHANNEL_INV_TAIL = 6u;
+const uint PARTICLE_GRADIENT_CHANNEL_KNOTS = 7u;
 
 const uint PARTICLE_DRAW_INDEX_COUNT = 0u;
 const uint PARTICLE_DRAW_INSTANCE_COUNT = 1u;
@@ -183,16 +208,19 @@ const uint PARTICLE_COLOR_MODE_TWO_COLORS = 2u;
 const uint PARTICLE_COLOR_MODE_TWO_GRADIENTS = 3u;
 const uint PARTICLE_COLOR_MODE_RANDOM_COLOR = 4u;
 
+const uint PARTICLE_STATE_START_ROW = 15u;
+const uint PARTICLE_STATE_WORDS = 36u;
+const uint PARTICLE_STATE_FLAG_ROTATION_INITIALIZED = 1u;
+const uint PARTICLE_STATE_FLAG_SEPARATE_VELOCITY = 2u;
+
 struct ParticleState {
     vec4 positionLife;   // position.xyz, remainingLifetime
     vec4 velocityLife;   // persistent velocity.xyz, startLifetime
-    vec4 renderVelocity; // ultimateVelocity.xyz, frameIndex
+    vec4 renderVelocity; // independent ultimate velocity when flagged, frameIndex
     vec4 startSize;      // startSize.xyz, startRow
     vec4 size;
-    vec4 startColor;
-    vec4 color;
     vec4 startRotation;  // quaternion after render-mode filtering
     vec4 deltaRotation;  // accumulated quaternion (CPU localMat equivalent)
     vec4 rotation;       // CPU rendering encoding: Euler or quat.xyz (+10 for negative w)
-    uvec4 identity;      // seed, stable handle, reserved, flags (bit 0: rotation initialized)
+    uvec4 colorSeedFlags; // start RGBA8, current RGBA8, seed, state flags
 };
