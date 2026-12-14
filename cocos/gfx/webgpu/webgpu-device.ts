@@ -584,6 +584,7 @@ export class WebGPUDevice extends Device {
         this._caps.maxTextureUnits = deviceLimits.maxSamplersPerShaderStage;
         this._caps.maxVertexTextureUnits = deviceLimits.maxSampledTexturesPerShaderStage;
         this._caps.maxBufferSize = deviceLimits.maxBufferSize;
+        this._caps.maxShaderStorageBufferBindings = deviceLimits.maxStorageBuffersPerShaderStage;
         this._caps.maxShaderStorageBlockSize = deviceLimits.maxStorageBufferBindingSize;
         this._caps.maxComputeSharedMemorySize = deviceLimits.maxComputeWorkgroupStorageSize;
         this._caps.maxComputeWorkGroupInvocations = deviceLimits.maxComputeInvocationsPerWorkgroup;

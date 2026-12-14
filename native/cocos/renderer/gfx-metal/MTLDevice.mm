@@ -102,6 +102,7 @@ bool CCMTLDevice::doInit(const DeviceInfo &info) {
     _caps.maxVertexUniformVectors = 256;
     _caps.maxUniformBufferBindings = mu::getMaxUniformBufferBindings(gpuFamily);
     _maxBufferBindingIndex = mu::getMaxEntriesInBufferArgumentTable(gpuFamily);
+    _caps.maxShaderStorageBufferBindings = _maxBufferBindingIndex;
     _icbSuppored = mu::isIndirectCommandBufferSupported(MTLFeatureSet(_mtlFeatureSet));
     _isSamplerDescriptorCompareFunctionSupported = mu::isSamplerDescriptorCompareFunctionSupported(gpuFamily);
 

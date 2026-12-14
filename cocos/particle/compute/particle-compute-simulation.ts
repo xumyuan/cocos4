@@ -41,6 +41,7 @@ const enum FrameParamWord {
 const SIMULATION_RESOURCES = [
     'FrameParams', 'StateBuffer', 'Control', 'BirthWords', 'ModuleWords', 'InstanceVertices', 'IndirectArguments',
 ] as const;
+const SIMULATION_STORAGE_BUFFER_BINDINGS = SIMULATION_RESOURCES.length - 1;
 interface SimulationShared extends ParticleComputeBindingLayout<typeof SIMULATION_RESOURCES[number]> {
     readonly initialize: PipelineState;
 }
@@ -109,6 +110,13 @@ export class ParticleComputeSimulation {
 
     public static validateBudget (device: Device, capacity: number): SimulationBudget {
         validateParticleComputeCapacity(capacity);
+        const maxStorageBindings = device.capabilities?.maxShaderStorageBufferBindings ?? 0;
+        if (maxStorageBindings > 0 && maxStorageBindings < SIMULATION_STORAGE_BUFFER_BINDINGS) {
+            throw new RangeError(
+                `Particle simulation requires ${SIMULATION_STORAGE_BUFFER_BINDINGS} storage buffer bindings; `
+                + `the enabled device maxShaderStorageBufferBindings is ${maxStorageBindings}`,
+            );
+        }
         const groupCount = Math.ceil(capacity / PARTICLE_COMPUTE_WORKGROUP_SIZE);
         const fullDispatch = createParticleComputeDispatch(device, groupCount);
 

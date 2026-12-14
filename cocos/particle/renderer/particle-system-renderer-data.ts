@@ -43,9 +43,18 @@ export function registerParticleComputeRendererFactory (factory: ComputeRenderer
     computeRendererFactory = factory;
 }
 
+const MIN_COMPUTE_STORAGE_BUFFER_BINDINGS = 6;
+
 function resolveComputeBackend (requested: ParticleSimulationBackend): ParticleSimulationBackend {
     if (requested !== ParticleSimulationBackend.ComputeGPU) return requested;
-    if (director.root?.device.gfxAPI !== API.WEBGPU) return ParticleSimulationBackend.CPU;
+
+    const device = director.root?.device;
+    if (device?.gfxAPI !== API.WEBGPU) return ParticleSimulationBackend.CPU;
+
+    const maxStorageBindings = device.capabilities?.maxShaderStorageBufferBindings ?? 0;
+    if (maxStorageBindings > 0 && maxStorageBindings < MIN_COMPUTE_STORAGE_BUFFER_BINDINGS) {
+        return ParticleSimulationBackend.CPU;
+    }
 
     if (!computeRendererFactory) {
         throw new Error('Compute particles require the particle-compute engine feature');
