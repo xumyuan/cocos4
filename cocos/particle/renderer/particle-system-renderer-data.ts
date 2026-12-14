@@ -43,6 +43,16 @@ export function registerParticleComputeRendererFactory (factory: ComputeRenderer
     computeRendererFactory = factory;
 }
 
+function resolveComputeBackend (requested: ParticleSimulationBackend): ParticleSimulationBackend {
+    if (requested !== ParticleSimulationBackend.ComputeGPU) return requested;
+    if (director.root?.device.gfxAPI !== API.WEBGPU) return ParticleSimulationBackend.CPU;
+
+    if (!computeRendererFactory) {
+        throw new Error('Compute particles require the particle-compute engine feature');
+    }
+    return ParticleSimulationBackend.ComputeGPU;
+}
+
 function isSupportGPUParticle (): boolean {
     const device: Device = director.root!.device;
     if (device.capabilities.maxVertexTextureUnits >= 8 && (device.getFormatFeatures(Format.RGBA32F)
@@ -266,33 +276,23 @@ export default class ParticleSystemRenderer {
             ParticleSimulationBackend.AnalyticGPU, ParticleSimulationBackend.ComputeGPU].includes(value)) {
             throw new RangeError('Unknown particle simulation backend');
         }
-        if (value === ParticleSimulationBackend.ComputeGPU) {
-            this._validateComputeBackend();
-        }
+        const backend = resolveComputeBackend(value);
         this._simulationBackend = value;
-        this._switchProcessor();
+        if (backend !== value && this._particleSystem?.processor instanceof ParticleSystemRendererCPU) return;
+
+        this._switchProcessor(backend);
     }
 
-    private _validateComputeBackend (): void {
-        if (!computeRendererFactory) {
-            throw new Error('Compute particles require the particle-compute engine feature');
-        }
-        if (director.root?.device.gfxAPI !== API.WEBGPU) {
-            throw new Error('Compute particles require the WebGPU backend');
-        }
-    }
-
-    private _createProcessor (): ParticleSystemRendererBase {
-        if (this._simulationBackend === ParticleSimulationBackend.ComputeGPU) {
-            this._validateComputeBackend();
+    private _createProcessor (backend: ParticleSimulationBackend): ParticleSystemRendererBase {
+        if (backend === ParticleSimulationBackend.ComputeGPU) {
             return computeRendererFactory!(this);
         }
-        const analytic = this._simulationBackend === ParticleSimulationBackend.AnalyticGPU
-            || (this._simulationBackend === ParticleSimulationBackend.Legacy && this._useGPU);
+        const analytic = backend === ParticleSimulationBackend.AnalyticGPU
+            || (backend === ParticleSimulationBackend.Legacy && this._useGPU);
         return analytic && isSupportGPUParticle() ? new ParticleSystemRendererGPU(this) : new ParticleSystemRendererCPU(this);
     }
 
-    /** Actual processor, including the analytic backend's compatibility fallback. */
+    /** Actual processor, including compatibility fallbacks. */
     public get activeSimulationBackend (): ParticleSimulationBackend {
         const processor = this._particleSystem?.processor;
         if (processor?.supportsBatchEmission) return ParticleSimulationBackend.ComputeGPU;
@@ -319,7 +319,7 @@ export default class ParticleSystemRenderer {
             this._useGPU = val;
         }
 
-        this._switchProcessor();
+        this._switchProcessor(ParticleSimulationBackend.Legacy);
     }
 
     /**
@@ -361,7 +361,7 @@ export default class ParticleSystemRenderer {
         this.create(ps);
         let processor: ParticleSystemRendererBase;
         try {
-            processor = this._createProcessor();
+            processor = this._createProcessor(resolveComputeBackend(this._simulationBackend));
             const useGPU = processor instanceof ParticleSystemRendererGPU;
             if (!this._particleSystem.processor) {
                 this._particleSystem.processor = processor;
@@ -386,12 +386,11 @@ export default class ParticleSystemRenderer {
         }
     }
 
-    private _switchProcessor (): void {
-        if (!this._particleSystem) {
-            return;
-        }
+    private _switchProcessor (backend: ParticleSimulationBackend): void {
+        if (!this._particleSystem || (!this._particleSystem.processor && !this._processorInitFailed)) return;
+
         try {
-            const processor = this._createProcessor();
+            const processor = this._createProcessor(backend);
             if (this._particleSystem.processor) {
                 if (this._particleSystem._trailModule) {
                     this._particleSystem._trailModule._detachFromScene();

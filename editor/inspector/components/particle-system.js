@@ -2,8 +2,8 @@
 
 const propUtils = require('../utils/prop');
 
-const COMPUTE_BACKEND_TIP = 'Compute GPU requires the particle-compute feature, WebGPU and the custom render pipeline in both the editor Scene and runtime. '
-    + 'Compute uses CPU particle materials. Legacy assets retain Use GPU behavior.';
+const COMPUTE_BACKEND_TIP = 'On WebGPU, Compute GPU uses the particle-compute feature, the custom render pipeline and CPU particle materials. '
+    + 'On other graphics backends, particles run on the CPU in the editor Scene and at runtime.';
 
 exports.template = /* html*/`
 <div class="particle-system-component">
