@@ -468,7 +468,6 @@ module.exports = link(mixin({
         particleMaterial: 'Particle material',
         trailMaterial: 'Trail material of particle',
         useGPU: 'Enable GPU particle',
-        trimCurveDomain: 'Trim flat segments at the start and end when baking Compute particle curves. Disable to sample the full time range.',
     },
     UIRenderer: {
         srcBlendFactor: 'Source blend factor',
