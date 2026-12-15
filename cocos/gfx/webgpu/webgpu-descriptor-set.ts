@@ -40,7 +40,6 @@ import {
 } from '../base/define';
 import { WebGPUDeviceManager } from './define';
 import { FormatToWGPUFormatType, SEPARATE_SAMPLER_BINDING_OFFSET } from './webgpu-commands';
-import type { WebGPUShaderSetLayout } from './webgpu-shader-layout';
 
 export class WebGPUDescriptorSet extends DescriptorSet {
     get gpuDescriptorSet (): IWebGPUGPUDescriptorSet {
@@ -50,7 +49,6 @@ export class WebGPUDescriptorSet extends DescriptorSet {
     private _gpuDescriptorSet: IWebGPUGPUDescriptorSet | null = null;
     private _bindGroupEntries: Map<number, GPUBindGroupEntry> = new Map<number, GPUBindGroupEntry>();
     private _dynamicOffsets: number[] = [];
-    private readonly _nativeGroups = new Map<GPUBindGroupLayout, GPUBindGroup>();
 
     get dynamicOffsets (): number[] {
         return this._dynamicOffsets;
@@ -95,7 +93,6 @@ export class WebGPUDescriptorSet extends DescriptorSet {
         this._textures.length = 0;
         this._samplers.length = 0;
         this._bindGroupEntries.clear();
-        this._nativeGroups.clear();
     }
 
     private _bindBufferEntry (bind: DescriptorSetLayoutBinding, buffer: WebGPUBuffer): void {
@@ -154,12 +151,9 @@ export class WebGPUDescriptorSet extends DescriptorSet {
     }
 
     private _applyBindGroup (): void {
-        if ((this._isDirty || this._isResourceChange()) && this._gpuDescriptorSet) {
+        if (this._gpuDescriptorSet && (this._isDirty || this._isResourceChange())) {
             const layout = this._layout as WebGPUDescriptorSetLayout;
             this._bindGroupEntries.clear();
-            this._nativeGroups.clear();
-            this._gpuDescriptorSet.bindGroup = null!;
-            this._gpuDescriptorSet.bindGroupLayout = null!;
             this._dynamicOffsets.length = 0;
             const descriptors = this._gpuDescriptorSet.gpuDescriptors;
             const bindings = layout.gpuDescriptorSetLayout!.bindings;
@@ -220,9 +214,14 @@ export class WebGPUDescriptorSet extends DescriptorSet {
                     }
                 }
             }
+
+            const nativeLayout = layout.gpuDescriptorSetLayout!.bindGroupLayout!;
+            this._gpuDescriptorSet.bindGroup = device.nativeDevice!.createBindGroup({
+                layout: nativeLayout,
+                entries: Array.from(this._bindGroupEntries.values()),
+            });
+            this._gpuDescriptorSet.bindGroupLayout = nativeLayout;
             this._isDirty = false;
-            // Wait for a concrete shader profile. The GFX layout may contain
-            // unused bindings or texture dimensions unknown to this template.
         }
     }
 
@@ -240,65 +239,18 @@ export class WebGPUDescriptorSet extends DescriptorSet {
                 const defaults = WebGPUDeviceManager.instance.defaultResource;
                 const expected = buffer === defaults.buffer && (bind.descriptorType & DESCRIPTOR_STORAGE_BUFFER_TYPE)
                     ? defaults.getStorageBuffer(binding).gpuBuffer : buffer.gpuBuffer;
-                return !expected || cached?.buffer !== expected.gpuBuffer || cached?.size !== expected.size;
+                return !expected || cached?.buffer !== expected.gpuBuffer || cached?.offset !== expected.gpuOffset || cached?.size !== expected.size;
             }
             const resource = (this._textures[index] || this._samplers[index]) as WebGPUTexture | WebGPUSampler | null;
             return !!resource?.hasChange;
         });
     }
 
-    public prepare (force?: boolean, profile?: WebGPUShaderSetLayout): GPUBindGroup | null {
-        const gpuDescriptorSet = this._gpuDescriptorSet;
-        if (!gpuDescriptorSet) {
-            return null;
-        }
-        // Rebuild when forced, when the bind group has never been built, or when resources changed.
-        if (force || this._isDirty || this._isResourceChange()) {
+    public prepare (force = false): void {
+        if (force) {
             this._isDirty = true;
-            this._applyBindGroup();
         }
-        const layout = this._layout as WebGPUDescriptorSetLayout;
-        const nativeLayout = profile?.layout || layout.getNativeLayout();
-        let group = this._nativeGroups.get(nativeLayout);
-        if (!group) {
-            group = this._createBindGroup(nativeLayout, profile?.entries || layout.gpuDescriptorSetLayout!.entries);
-            this._nativeGroups.set(nativeLayout, group);
-        }
-        gpuDescriptorSet.bindGroupLayout = nativeLayout;
-        gpuDescriptorSet.bindGroup = group;
-        return group;
-    }
-
-    private _createBindGroup (nativeLayout: GPUBindGroupLayout, activeEntries: readonly GPUBindGroupLayoutEntry[]): GPUBindGroup {
-        const device = WebGPUDeviceManager.instance;
-        const nativeDevice = device.nativeDevice;
-        const entries: GPUBindGroupEntry[] = [];
-        for (const active of activeEntries) {
-            const source = this._bindGroupEntries.get(active.binding);
-            if (!source) {
-                throw new Error(`No GFX resource bound for shader binding ${active.binding}`);
-            }
-            let entry = source;
-            if (active.texture) {
-                const index = this._gpuDescriptorSet!.descriptorIndices[active.binding];
-                const texture = this._textures[index] as WebGPUTexture | undefined;
-                if (!texture || !texture.gpuTexture?.gpuTexture) {
-                    const dimension = active.texture.viewDimension || '2d';
-                    if (dimension === 'cube') {
-                        entry = { binding: active.binding, resource: device.defaultResource.cubeTexture.getNativeTextureView()! };
-                    } else if (dimension === 'cube-array' || dimension === '2d-array') {
-                        const fallback = dimension === 'cube-array' ? device.defaultResource.cubeTexture : device.defaultResource.texture;
-                        entry = { binding: active.binding, resource: fallback.gpuTexture.gpuTexture!.createView({ dimension }) };
-                    }
-                }
-            }
-            entries.push(entry);
-        }
-        const bindGroup = nativeDevice?.createBindGroup({
-            layout: nativeLayout,
-            entries,
-        });
-        return bindGroup!;
+        this._applyBindGroup();
     }
 
     public update (): void {

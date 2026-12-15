@@ -7,9 +7,7 @@ import {
 } from '../../gfx';
 import type { Buffer, DescriptorSet, DescriptorSetLayout, Shader, ShaderInfo } from '../../gfx';
 import type { MacroRecord } from '../../render-scene/core/pass-utils';
-import type { ComputeCommand } from '../../rendering/custom/executor';
 import type { ProgramLibrary } from '../../rendering/custom/private';
-import type { WebPipeline } from '../../rendering/custom/web-pipeline';
 
 export const ComputeDrawOffset = {
     INDEX_COUNT: 0,
@@ -77,6 +75,13 @@ export interface Disposable {
 
 export type ParticleComputeFamily = 'simulation' | 'render';
 
+interface ComputeCommand {
+    readonly pipeline: PipelineState;
+    readonly set: DescriptorSet;
+    readonly slot: number;
+    readonly info: DispatchInfo;
+}
+
 interface ParticlePass {
     readonly family: ParticleComputeFamily;
     readonly group: Buffer;
@@ -108,42 +113,26 @@ function getBatch (device: Device): DeviceComputeBatch {
     return batch;
 }
 
-function recordTasks (pipeline: WebPipeline): void {
-    const batch = deviceBatches.get(pipeline.device);
-    if (!batch?.passes.length) return;
-
-    for (const family of ['simulation', 'render'] as const) {
-        const tasks = batch.passes.filter((task) => task.family === family);
-        if (!tasks.length) {
-            continue;
-        }
-        const passName = family === 'simulation' ? 'ParticleSimulation' : 'ParticleRenderPrepare';
-        const queue = pipeline.addRawComputePass(passName).addQueue('');
-        const nextWave = new Map<Buffer, number>();
-        const waves: ComputeCommand[][] = [];
-        for (const task of tasks) {
-            let index = nextWave.get(task.group) ?? 0;
-            for (const command of task.commands) {
-                (waves[index] ??= []).push(command);
-                ++index;
-            }
-            nextWave.set(task.group, index);
-        }
-        for (const wave of waves) {
-            wave.sort((a, b) => a.pipeline.objectID - b.pipeline.objectID);
-            for (const command of wave) {
-                queue.addRawDispatch(command);
-            }
-        }
-    }
-    batch.passes.length = 0;
-}
-
 export function discardParticleRenderPrepare (device: Device, owner: object): void {
     const batch = deviceBatches.get(device);
     if (batch) {
         batch.passes = batch.passes.filter((pass) => pass.family !== 'render' || pass.owner !== owner);
     }
+}
+
+// Group independent emitters by pipeline. Keep submission order for pool migration and dependent passes.
+function batchIndependentSteps (passes: ParticlePass[]): void {
+    const pipeline = passes[0].commands[0]?.pipeline;
+    if (passes.every((pass) => pass.commands[0]?.pipeline === pipeline)) return;
+
+    const groups = new Set<Buffer>();
+    for (const pass of passes) {
+        if (!pass.owner || pass.family !== 'simulation' || pass.commands.length !== 1 || groups.has(pass.group)) return;
+
+        groups.add(pass.group);
+    }
+
+    passes.sort((a, b) => a.commands[0].pipeline.objectID - b.commands[0].pipeline.objectID);
 }
 
 export function flushParticleComputeCommands (device?: Device | null, group?: Buffer): void {
@@ -156,6 +145,10 @@ export function flushParticleComputeCommands (device?: Device | null, group?: Bu
 
     const passes = group ? batch.passes.filter((pass) => pass.group === group) : batch.passes;
     batch.passes = group ? batch.passes.filter((pass) => pass.group !== group) : [];
+    if (!group && passes.length > 1) {
+        batchIndependentSteps(passes);
+    }
+
     if (passes.length) {
         const cmd = batch.cmd;
         cmd.begin();
@@ -202,17 +195,8 @@ function ensureFrameHooks (): void {
     director.on(Director.EVENT_BEGIN_FRAME, () => {
         inDirectorFrame = true;
     });
-    if (Director.EVENT_BEFORE_PIPELINE_SETUP) {
-        director.on(Director.EVENT_BEFORE_PIPELINE_SETUP, recordTasks);
-    }
-    director.on(Director.EVENT_BEFORE_RENDER, () => {
-        if (!director.root?.customPipeline?.addRawComputePass) {
-            finish();
-        }
-    });
-    if (Director.EVENT_AFTER_RENDER) {
-        director.on(Director.EVENT_AFTER_RENDER, finish);
-    }
+    // Submit all emitters before the first draw. Frames without cameras still drain at END_FRAME.
+    director.on(Director.EVENT_BEFORE_RENDER, finish);
     director.on(Director.EVENT_END_FRAME, finish);
     director.on(Director.EVENT_RESET, finish);
 }
@@ -238,10 +222,11 @@ export function afterParticleComputeSubmit (device: Device, group: Buffer, start
 
 export function readParticleComputeCount (device: Device, buffer: Buffer, offset: number, group: Buffer): Promise<ArrayBuffer> {
     ensureFrameHooks();
-    if (!inDirectorFrame || !cclegacy.director?.root?.customPipeline?.addRawComputePass) {
-        flushParticleComputeCommands(device, group);
+    // If this pool has already been submitted, copy now before another tick can overwrite its count.
+    if (!inDirectorFrame || !deviceBatches.get(device)?.passes.some((pass) => pass.group === group && pass.family === 'simulation')) {
         return device.readBuffer(buffer, offset, 4);
     }
+
     return new Promise((resolve, reject) => {
         afterParticleComputeSubmit(device, group, () => {
             try {
