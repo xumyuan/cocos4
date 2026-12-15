@@ -26,12 +26,10 @@ import { DescriptorSetLayout } from '../base/descriptor-set-layout';
 import { IWebGPUGPUDescriptorSetLayout } from './webgpu-gpu-objects';
 import { createBindGroupLayoutEntry } from './webgpu-commands';
 import {
-    DescriptorSetInfo,
     DescriptorSetLayoutInfo,
     DESCRIPTOR_DYNAMIC_TYPE,
 } from '../base/define';
 import { WebGPUDeviceManager } from './define';
-import type { WebGPUDescriptorSet } from './webgpu-descriptor-set';
 import { WebGPUTexture } from './webgpu-texture';
 import { DescriptorSet } from '../base/descriptor-set';
 import { WebGPUBuffer } from './webgpu-buffer';
@@ -41,9 +39,6 @@ export class WebGPUDescriptorSetLayout extends DescriptorSetLayout {
     get gpuDescriptorSetLayout (): IWebGPUGPUDescriptorSetLayout | null { return this._gpuDescriptorSetLayout!; }
 
     private _gpuDescriptorSetLayout: IWebGPUGPUDescriptorSetLayout | null = null;
-    private _defaultSet: WebGPUDescriptorSet | null = null;
-    private _layoutKey = '';
-    private _dynamicOffsetOrder: number[] = [];
     private _bindGrpLayoutEntries: Map<number, GPUBindGroupLayoutEntry> = new Map<number, GPUBindGroupLayoutEntry>();
 
     private _hasChange = false;
@@ -71,23 +66,6 @@ export class WebGPUDescriptorSetLayout extends DescriptorSetLayout {
     public resetChanged (): void {
         this._hasChange = false;
     }
-
-    public isCompatible (other: DescriptorSetLayout): boolean {
-        return this === other || this._layoutKey === (other as WebGPUDescriptorSetLayout)._layoutKey;
-    }
-
-    public getDefaultSet (): WebGPUDescriptorSet {
-        if (!this._defaultSet) {
-            this._defaultSet = WebGPUDeviceManager.instance.createDescriptorSet(new DescriptorSetInfo(this)) as WebGPUDescriptorSet;
-        }
-
-        return this._defaultSet;
-    }
-
-    public get dynamicOffsetOrder (): readonly number[] {
-        return this._dynamicOffsetOrder;
-    }
-
     public initialize (info: Readonly<DescriptorSetLayoutInfo>): void {
         Array.prototype.push.apply(this._bindings, info.bindings);
         const gfxDevice = WebGPUDeviceManager.instance;
@@ -130,11 +108,6 @@ export class WebGPUDescriptorSetLayout extends DescriptorSetLayout {
                 ),
             );
         });
-        // WebGPU matches layout entries and consumes dynamic offsets in binding number order.
-        bindGrpLayoutEntries.sort((a, b) => a.binding - b.binding);
-        this._layoutKey = JSON.stringify(bindGrpLayoutEntries);
-        this._dynamicOffsetOrder = dynamicBindings.map((_, i) => i).sort((a, b) => dynamicBindings[a] - dynamicBindings[b]);
-
         const device = gfxDevice.nativeDevice!;
         const groupLayout = device.createBindGroupLayout({
             entries: bindGrpLayoutEntries,
@@ -157,8 +130,6 @@ export class WebGPUDescriptorSetLayout extends DescriptorSetLayout {
     }
 
     public destroy (): void {
-        this._defaultSet?.destroy();
-        this._defaultSet = null;
         this._bindings.length = 0;
         this.clear();
         this._gpuDescriptorSetLayout = null;

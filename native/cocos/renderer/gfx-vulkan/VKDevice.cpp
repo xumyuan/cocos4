@@ -315,7 +315,7 @@ bool CCVKDevice::doInit(const DeviceInfo & /*info*/) {
     _caps.maxUniformBufferBindings = limits.maxDescriptorSetUniformBuffers;
     _caps.maxUniformBlockSize = limits.maxUniformBufferRange;
     _caps.maxShaderStorageBlockSize = limits.maxStorageBufferRange;
-    _caps.maxShaderStorageBufferBindings = std::min(limits.maxPerStageDescriptorStorageBuffers, limits.maxDescriptorSetStorageBuffers);
+    _caps.maxShaderStorageBufferBindings = limits.maxDescriptorSetStorageBuffers;
     _caps.maxTextureUnits = limits.maxDescriptorSetSampledImages;
     _caps.maxVertexTextureUnits = limits.maxPerStageDescriptorSampledImages;
     _caps.maxColorRenderTargets = limits.maxColorAttachments;

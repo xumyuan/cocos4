@@ -24,8 +24,6 @@
 
 #include "GLES3Std.h"
 
-#include <algorithm>
-
 #include "GLES3Buffer.h"
 #include "GLES3CommandBuffer.h"
 #include "GLES3Commands.h"
@@ -207,17 +205,10 @@ bool GLES3Device::doInit(const DeviceInfo & /*info*/) {
     glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, reinterpret_cast<GLint *>(&_caps.maxArrayTextureLayers));
     glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE, reinterpret_cast<GLint *>(&_caps.max3DTextureSize));
 
-    uint32_t maxShaderStorageBufferBindings = 0;
     if (_gpuConstantRegistry->glMinorVersion) {
-        GLint maxStorageBindings = 0;
-        GLint maxComputeStorageBlocks = 0;
         glGetIntegerv(GL_MAX_IMAGE_UNITS, reinterpret_cast<GLint *>(&_caps.maxImageUnits));
         glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, reinterpret_cast<GLint *>(&_caps.maxShaderStorageBlockSize));
-        glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &maxStorageBindings);
-        glGetIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &maxComputeStorageBlocks);
-        maxShaderStorageBufferBindings = maxStorageBindings > 0 ? static_cast<uint32_t>(maxStorageBindings) : 0U;
-        const uint32_t perStageStorageBindings = maxComputeStorageBlocks > 0 ? static_cast<uint32_t>(maxComputeStorageBlocks) : 0U;
-        _caps.maxShaderStorageBufferBindings = std::min(maxShaderStorageBufferBindings, perStageStorageBindings);
+        glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, reinterpret_cast<GLint *>(&_caps.maxShaderStorageBufferBindings));
         glGetIntegerv(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE, reinterpret_cast<GLint *>(&_caps.maxComputeSharedMemorySize));
         glGetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, reinterpret_cast<GLint *>(&_caps.maxComputeWorkGroupInvocations));
         glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_SIZE, 0, reinterpret_cast<GLint *>(&_caps.maxComputeWorkGroupSize.x));
@@ -244,7 +235,7 @@ bool GLES3Device::doInit(const DeviceInfo & /*info*/) {
     cmdBuffInfo.queue = _queue;
     _cmdBuff = createCommandBuffer(cmdBuffInfo);
 
-    _gpuStateCache->initialize(_caps.maxTextureUnits, _caps.maxImageUnits, _caps.maxUniformBufferBindings, maxShaderStorageBufferBindings, _caps.maxVertexAttributes);
+    _gpuStateCache->initialize(_caps.maxTextureUnits, _caps.maxImageUnits, _caps.maxUniformBufferBindings, _caps.maxShaderStorageBufferBindings, _caps.maxVertexAttributes);
 
 #if CC_USE_PIPELINE_CACHE
     _pipelineCache = std::make_unique<GLES3PipelineCache>();

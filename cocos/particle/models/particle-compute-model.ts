@@ -397,7 +397,7 @@ export default class ParticleComputeModel extends ParticleBatchModel {
                 indexBuffer,
                 argumentsBuffer,
             );
-            nextSubMesh.iaInfo.gpuIndirect = { offset: 0, count: 1, stride: 20 };
+            nextSubMesh.iaInfo.gpuIndexedIndirect = true;
             this.initSubModel(0, nextSubMesh, material);
             this._destroyPrepareResources();
             this._dynamicVertices = dynamicBuffer;

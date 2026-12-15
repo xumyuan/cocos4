@@ -31,6 +31,8 @@ import { WebGPUDeviceManager } from './define';
 import { errorID } from '../../core';
 
 export class WebGPUInputAssembler extends InputAssembler {
+    public gpuIndexedIndirect = false;
+
     public get gpuInputAssembler (): IWebGPUGPUInputAssembler {
         return this._gpuInputAssembler!;
     }
@@ -38,8 +40,8 @@ export class WebGPUInputAssembler extends InputAssembler {
     private _gpuInputAssembler: IWebGPUGPUInputAssembler | null = null;
 
     public initialize (info: Readonly<InputAssemblerInfo>): void {
-        if (info.gpuIndirect && !info.indirectBuffer) {
-            throw new Error('GPU indirect input assemblers require an indirectBuffer.');
+        if (info.gpuIndexedIndirect && (!info.indirectBuffer || !info.indexBuffer)) {
+            throw new Error('GPU indexed indirect drawing requires index and indirect buffers.');
         }
         if (info.vertexBuffers.length === 0) {
             errorID(16331);
@@ -65,7 +67,7 @@ export class WebGPUInputAssembler extends InputAssembler {
         this._drawInfo.firstInstance = 0;
 
         this._indirectBuffer = info.indirectBuffer || null;
-        this._gpuIndirect = info.gpuIndirect ? { ...info.gpuIndirect } : null;
+        this.gpuIndexedIndirect = info.gpuIndexedIndirect;
         const vertBuffSize = info.vertexBuffers.length;
         const gpuVertexBuffers: IWebGPUGPUBuffer[] = new Array<IWebGPUGPUBuffer>(vertBuffSize);
         for (let i = 0; i < vertBuffSize; ++i) {

@@ -581,8 +581,6 @@ export class WebGPUDevice extends Device {
 
         // Report enabled device limits, which are the values validation enforces.
         const deviceLimits = device.limits;
-        this._caps.maxTextureUnits = deviceLimits.maxSamplersPerShaderStage;
-        this._caps.maxVertexTextureUnits = deviceLimits.maxSampledTexturesPerShaderStage;
         this._caps.maxBufferSize = deviceLimits.maxBufferSize;
         this._caps.maxShaderStorageBufferBindings = deviceLimits.maxStorageBuffersPerShaderStage;
         this._caps.maxShaderStorageBlockSize = deviceLimits.maxStorageBufferBindingSize;
