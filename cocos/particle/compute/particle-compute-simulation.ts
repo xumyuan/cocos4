@@ -15,12 +15,17 @@ import type { Disposable, ParticleComputeBindingLayout } from './particle-comput
 import { ComputeModuleFlag, ComputeModuleOffset } from './particle-compute-modules';
 
 export const ComputeSimControlOffset = {
-    LIVE_COUNT: 0,
-    ACCEPTED: 1,
-    GROUP_OFFSETS: 2,
-    ARC_TOTAL: 3,
-    ARC_LAST_TIME: 4,
-    RING: 5,
+    // LAST_SLOT contains the word offset of the most recent simulation result.
+    LAST_SLOT: 0,
+    GROUP_OFFSETS: 1,
+    RING: 2,
+    SLOT_COUNT: 3,
+    SLOT_WORDS: 5,
+    SLOT_LIVE_COUNT: 0,
+    SLOT_EMITTED: 1,
+    SLOT_ARC_TOTAL: 2,
+    SLOT_ARC_LAST_TIME: 3,
+    SLOT_SPAWN_CURSOR: 4,
     HEADER_WORDS: 17,
 } as const;
 
@@ -81,9 +86,8 @@ export class ParticleComputeSimulation {
     private _state!: Buffer;
     private _frameSet!: DescriptorSet;
     private readonly _stepPipelines = new Map<boolean, PipelineState>();
-    private _ringStep = 0;
+    private _lastSlot = ComputeSimControlOffset.SLOT_COUNT - 1;
     private _pendingPoolWrite = false;
-    private readonly _resetCounts = new Uint32Array(2);
     private readonly _drawWords = new Uint32Array(5);
     private readonly _dummyVertices: Buffer;
     private readonly _dummyArguments: Buffer;
@@ -240,7 +244,7 @@ export class ParticleComputeSimulation {
                 next._epoch = this._epoch + 1;
                 return next;
             }
-            next._ringStep = this._ringStep;
+            next._lastSlot = this._lastSlot;
             next._tick = this._tick;
             next._epoch = this._epoch;
             next._activeBound = this._activeBound;
@@ -290,7 +294,7 @@ export class ParticleComputeSimulation {
         const hasNoise = (moduleData[ComputeModuleOffset.FLAGS] & ComputeModuleFlag.NOISE) !== 0;
         const pipeline = this._getStepPipeline(hasNoise);
         if (this._pendingPoolWrite) {
-            // Initialization or migration writes the header that this tick resets on the queue.
+            // Finish initialization before reusing its parameter buffer and descriptor set.
             flushParticleComputeCommands(this._device, this._state);
             this._pendingPoolWrite = false;
         } else {
@@ -299,14 +303,14 @@ export class ParticleComputeSimulation {
         const vertices = output?.dynamicVertices ?? this._dummyVertices;
         const args = output?.drawArguments ?? this._dummyArguments;
         this._bindOutput(vertices, args);
-        this._control.update(this._resetCounts);
         if (args !== this._dummyArguments) {
             this._drawWords[0] = output?.indexCount ?? 0;
             args.update(this._drawWords);
         }
+        const slot = (this._lastSlot + 1) % ComputeSimControlOffset.SLOT_COUNT;
         this._paramWords[FrameParamWord.STRIDE] = vertices === this._dummyVertices ? 0 : vertices.stride / 4;
         this._paramWords[FrameParamWord.TEXTURE] = Number(output?.textureAnimation ?? false);
-        this._paramWords[FrameParamWord.RING] = this._ringStep;
+        this._paramWords[FrameParamWord.RING] = slot;
         this._paramWords[FrameParamWord.REQUESTED] = requested;
         this._paramWords[FrameParamWord.BATCH_COUNT] = batches.length;
         this._paramFloats.set(gravity ?? DEFAULT_GRAVITY, FrameParamWord.GRAVITY_X);
@@ -326,7 +330,7 @@ export class ParticleComputeSimulation {
             slot: this._shared.setIndex,
             info: this._fullDispatch,
         }]);
-        this._ringStep = (this._ringStep + 1) % 3;
+        this._lastSlot = slot;
         this._activeBound = simBound;
         this._totalRequested += requested;
         this._tick++;
@@ -338,8 +342,10 @@ export class ParticleComputeSimulation {
 
         const epoch = this._epoch;
         const requestedAtStart = this._totalRequested;
-        const wordBytes = Uint32Array.BYTES_PER_ELEMENT;
-        const bytes = await readParticleComputeCount(this._device, this._control, ComputeSimControlOffset.LIVE_COUNT * wordBytes, this._state);
+        // Capture the slot before deferring the copy. Skipped ticks do not advance the ring.
+        const layout = ComputeSimControlOffset;
+        const word = layout.RING + this._lastSlot * layout.SLOT_WORDS + layout.SLOT_LIVE_COUNT;
+        const bytes = await readParticleComputeCount(this._device, this._control, word * Uint32Array.BYTES_PER_ELEMENT, this._state);
         const count = new Uint32Array(bytes)[0];
         if (!this._destroyed && this._epoch === epoch) {
             const addedAfter = this._totalRequested - requestedAtStart;
@@ -355,7 +361,7 @@ export class ParticleComputeSimulation {
         }
         flushParticleComputeCommands(this._device, this._state);
         this._bindOutput(this._dummyVertices, this._dummyArguments);
-        this._ringStep = 0;
+        this._lastSlot = ComputeSimControlOffset.SLOT_COUNT - 1;
         this._pendingPoolWrite = true;
         this._epoch++;
         this._tick = 0;

@@ -66,6 +66,10 @@ layout(std430) readonly buffer ModuleWords {
 uint ccParamU(uint index) {
     return moduleWords[index];
 }
+
+uint ccParticleSlot(uint index) {
+    return PARTICLE_SIM_CTRL_RING + PARTICLE_SIM_CTRL_SLOT_WORDS * index;
+}
 }%
 
 CCProgram instance-output %{
@@ -119,19 +123,24 @@ void main() {
         control[PARTICLE_SIM_CTRL_HEADER_WORDS + h] = 0u;
     }
     if (h == 0u) {
-        uint arc = timeInfo.z > 0.5 ? control[PARTICLE_SIM_CTRL_ARC_TOTAL] : 0u;
-        uint last = timeInfo.z > 0.5 ? control[PARTICLE_SIM_CTRL_ARC_LAST_TIME] : floatBitsToUint(timeInfo.y);
+        uint arc = 0u;
+        uint last = floatBitsToUint(timeInfo.y);
+        if (timeInfo.z > 0.5) {
+            uint previous = control[PARTICLE_SIM_CTRL_LAST_SLOT];
+            arc = control[previous + PARTICLE_SIM_CTRL_SLOT_ARC_TOTAL];
+            last = control[previous + PARTICLE_SIM_CTRL_SLOT_ARC_LAST_TIME];
+        }
+
         for (uint j = 0u; j < PARTICLE_SIM_CTRL_HEADER_WORDS; ++j) {
             control[j] = 0u;
         }
-        control[PARTICLE_SIM_CTRL_ARC_TOTAL] = arc;
-        control[PARTICLE_SIM_CTRL_ARC_LAST_TIME] = last;
+
+        // The first dispatch writes slot zero and reads the last slot.
+        uint initial = ccParticleSlot(PARTICLE_SIM_CTRL_SLOT_COUNT - 1u);
+        control[PARTICLE_SIM_CTRL_LAST_SLOT] = initial;
         control[PARTICLE_SIM_CTRL_GROUP_OFFSETS] = PARTICLE_SIM_CTRL_HEADER_WORDS + (counts.x + 31u) / 32u;
-        for (uint j = 0u; j < 3u; ++j) {
-            uint base = PARTICLE_SIM_CTRL_RING + 4u * j;
-            control[base + 2u] = arc;
-            control[base + 3u] = last;
-        }
+        control[initial + PARTICLE_SIM_CTRL_SLOT_ARC_TOTAL] = arc;
+        control[initial + PARTICLE_SIM_CTRL_SLOT_ARC_LAST_TIME] = last;
     }
 }
 }%
@@ -165,11 +174,11 @@ void main() {
     uint h = ccParticleInvocationIndex();
     uint lane = gl_LocalInvocationID.x;
     // Read the previous step, accumulate into the current slot and prime the next slot independently.
-    uint prev = PARTICLE_SIM_CTRL_RING + 4u * ((counts.w + 2u) % 3u);
-    uint cur = PARTICLE_SIM_CTRL_RING + 4u * counts.w;
-    uint next = PARTICLE_SIM_CTRL_RING + 4u * ((counts.w + 1u) % 3u);
-    uint accepted = min(counts.y, counts.x - control[prev]);
-    uint emitted = control[prev + 1u];
+    uint prev = ccParticleSlot((counts.w + PARTICLE_SIM_CTRL_SLOT_COUNT - 1u) % PARTICLE_SIM_CTRL_SLOT_COUNT);
+    uint cur = ccParticleSlot(counts.w);
+    uint next = ccParticleSlot((counts.w + 1u) % PARTICLE_SIM_CTRL_SLOT_COUNT);
+    uint accepted = min(counts.y, counts.x - control[prev + PARTICLE_SIM_CTRL_SLOT_LIVE_COUNT]);
+    uint emitted = control[prev + PARTICLE_SIM_CTRL_SLOT_EMITTED];
     bool valid = h < counts.x;
     uint word = PARTICLE_SIM_CTRL_HEADER_WORDS + h / 32u;
     if (lane % 32u == 0u) {
@@ -183,7 +192,7 @@ void main() {
     if (counts.y > 0u) {
         uint prefix = exclusivePrefix(lane, uint(valid && !alive));
         if (lane == 0u && sums[63] > 0u) {
-            groupBase = atomicAdd(control[PARTICLE_SIM_CTRL_ACCEPTED], sums[63]);
+            groupBase = atomicAdd(control[cur + PARTICLE_SIM_CTRL_SLOT_SPAWN_CURSOR], sums[63]);
         }
         barrier();
         if (valid && !alive) {
@@ -197,8 +206,8 @@ void main() {
         p = states[h];
     }
     if (spawnIndex < accepted || h == 0u) {
-        float total = uintBitsToFloat(control[prev + 2u]);
-        float last = uintBitsToFloat(control[prev + 3u]);
+        float total = uintBitsToFloat(control[prev + PARTICLE_SIM_CTRL_SLOT_ARC_TOTAL]);
+        float last = uintBitsToFloat(control[prev + PARTICLE_SIM_CTRL_SLOT_ARC_LAST_TIME]);
         for (uint batch = 0u; batch < counts.z; ++batch) {
             uint header = batch * PARTICLE_BIRTH_BATCH_HEADER_WORDS;
             uint begin = birthWords[header + PARTICLE_BIRTH_BATCH_BEGIN];
@@ -219,12 +228,13 @@ void main() {
             }
         }
         if (h == 0u) {
-            control[next] = 0u;
-            control[cur + 1u] = emitted + accepted;
-            control[cur + 2u] = floatBitsToUint(total);
-            control[cur + 3u] = floatBitsToUint(last);
-            control[PARTICLE_SIM_CTRL_ARC_TOTAL] = floatBitsToUint(total);
-            control[PARTICLE_SIM_CTRL_ARC_LAST_TIME] = floatBitsToUint(last);
+            // Only later dispatches consume LAST_SLOT and the two cleared counters.
+            control[next + PARTICLE_SIM_CTRL_SLOT_LIVE_COUNT] = 0u;
+            control[next + PARTICLE_SIM_CTRL_SLOT_SPAWN_CURSOR] = 0u;
+            control[cur + PARTICLE_SIM_CTRL_SLOT_EMITTED] = emitted + accepted;
+            control[cur + PARTICLE_SIM_CTRL_SLOT_ARC_TOTAL] = floatBitsToUint(total);
+            control[cur + PARTICLE_SIM_CTRL_SLOT_ARC_LAST_TIME] = floatBitsToUint(last);
+            control[PARTICLE_SIM_CTRL_LAST_SLOT] = cur;
         }
     }
 
@@ -308,12 +318,10 @@ void main() {
     }
 
     if (lane == 0u && groupCount > 0u) {
-        groupBase = atomicAdd(control[PARTICLE_SIM_CTRL_LIVE_COUNT], groupCount);
+        groupBase = atomicAdd(control[cur + PARTICLE_SIM_CTRL_SLOT_LIVE_COUNT], groupCount);
         control[control[PARTICLE_SIM_CTRL_GROUP_OFFSETS] + ccParticleGroupIndex()] = groupBase;
-        uint end = groupBase + groupCount;
-        atomicMax(control[cur], end);
         if (outputInfo.x != 0u) {
-            atomicMax(arguments[PARTICLE_DRAW_INSTANCE_COUNT], end);
+            atomicMax(arguments[PARTICLE_DRAW_INSTANCE_COUNT], groupBase + groupCount);
         }
     }
     barrier();
@@ -348,7 +356,8 @@ layout(std430) readonly buffer SimulationCounters {
 
 void main() {
     uint i = ccParticleInvocationIndex();
-    uint count = min(counters[PARTICLE_SIM_CTRL_LIVE_COUNT], renderInfo.x);
+    uint slot = counters[PARTICLE_SIM_CTRL_LAST_SLOT];
+    uint count = min(counters[slot + PARTICLE_SIM_CTRL_SLOT_LIVE_COUNT], renderInfo.x);
 
     if (i == 0u) {
         arguments[PARTICLE_DRAW_INDEX_COUNT] = renderInfo.y;
@@ -421,15 +430,10 @@ void main() {
             newData[i * PARTICLE_STATE_WORDS + PARTICLE_STATE_START_ROW] = oldData[i * PARTICLE_STATE_WORDS + PARTICLE_STATE_START_ROW];
         }
         if (i == 0u) {
-            uint arc = oldControl[PARTICLE_SIM_CTRL_ARC_TOTAL];
-            uint last = oldControl[PARTICLE_SIM_CTRL_ARC_LAST_TIME];
-            newControl[PARTICLE_SIM_CTRL_ARC_TOTAL] = arc;
-            newControl[PARTICLE_SIM_CTRL_ARC_LAST_TIME] = last;
-            for (uint j = 0u; j < 3u; ++j) {
-                uint base = PARTICLE_SIM_CTRL_RING + 4u * j;
-                newControl[base + 2u] = arc;
-                newControl[base + 3u] = last;
-            }
+            uint src = oldControl[PARTICLE_SIM_CTRL_LAST_SLOT];
+            uint dst = newControl[PARTICLE_SIM_CTRL_LAST_SLOT];
+            newControl[dst + PARTICLE_SIM_CTRL_SLOT_ARC_TOTAL] = oldControl[src + PARTICLE_SIM_CTRL_SLOT_ARC_TOTAL];
+            newControl[dst + PARTICLE_SIM_CTRL_SLOT_ARC_LAST_TIME] = oldControl[src + PARTICLE_SIM_CTRL_SLOT_ARC_LAST_TIME];
         }
         return;
     }
