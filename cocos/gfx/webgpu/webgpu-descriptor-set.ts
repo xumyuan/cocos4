@@ -70,7 +70,6 @@ export class WebGPUDescriptorSet extends DescriptorSet {
         const bindGroup = null!;
         const bindGroupLayout = null!;
         this._gpuDescriptorSet = { gpuDescriptors, descriptorIndices, bindGroup, bindGroupLayout };
-        this._isDirty = true;
         const bindingSize = bindings.length;
         for (let i = 0; i < bindingSize; ++i) {
             const binding = bindings[i];
@@ -96,8 +95,7 @@ export class WebGPUDescriptorSet extends DescriptorSet {
     }
 
     private _bindBufferEntry (bind: DescriptorSetLayoutBinding, buffer: WebGPUBuffer): void {
-        const descriptorIndex = this._gpuDescriptorSet!.descriptorIndices[bind.binding];
-        const destBind = this._gpuDescriptorSet!.gpuDescriptors[descriptorIndex];
+        const destBind = this._gpuDescriptorSet!.gpuDescriptors[bind.binding];
         if (destBind) {
             destBind.gpuBuffer = buffer.gpuBuffer;
         }
@@ -115,8 +113,7 @@ export class WebGPUDescriptorSet extends DescriptorSet {
     }
 
     private _bindTextureEntry (bind: DescriptorSetLayoutBinding, texture: WebGPUTexture): void {
-        const descriptorIndex = this._gpuDescriptorSet!.descriptorIndices[bind.binding];
-        this._gpuDescriptorSet!.gpuDescriptors[descriptorIndex].gpuTexture = texture.gpuTexture;
+        this._gpuDescriptorSet!.gpuDescriptors[bind.binding].gpuTexture = texture.gpuTexture;
         const nativeTexView = texture.getNativeTextureView()!;
         const bindGrpEntry: GPUBindGroupEntry = {
             binding: bind.binding,
@@ -128,10 +125,9 @@ export class WebGPUDescriptorSet extends DescriptorSet {
 
     private _bindSamplerEntry (bind: DescriptorSetLayoutBinding, sampler: WebGPUSampler): void {
         const samplerIdx = bind.binding + SEPARATE_SAMPLER_BINDING_OFFSET;
-        const descriptorIndex = this._gpuDescriptorSet!.descriptorIndices[bind.binding];
-        this._gpuDescriptorSet!.gpuDescriptors[descriptorIndex].gpuSampler = sampler.gpuSampler;
+        this._gpuDescriptorSet!.gpuDescriptors[bind.binding].gpuSampler = sampler.gpuSampler;
         const device = WebGPUDeviceManager.instance;
-        const currTexture = (this._textures[descriptorIndex] || device.defaultResource.texture) as WebGPUTexture;
+        const currTexture = (this._textures[bind.binding] || device.defaultResource.texture) as WebGPUTexture;
         const levelCount = currTexture.levelCount;
         const texFormat = currTexture.format;
         const isUnFilter = FormatToWGPUFormatType(texFormat) === 'unfilterable-float'
@@ -151,7 +147,7 @@ export class WebGPUDescriptorSet extends DescriptorSet {
     }
 
     private _applyBindGroup (): void {
-        if (this._gpuDescriptorSet && (this._isDirty || this._isResourceChange())) {
+        if (this._isDirty && this._gpuDescriptorSet) {
             const layout = this._layout as WebGPUDescriptorSetLayout;
             this._bindGroupEntries.clear();
             this._dynamicOffsets.length = 0;
@@ -162,21 +158,17 @@ export class WebGPUDescriptorSet extends DescriptorSet {
             for (let i = 0; i < descCount; ++i) {
                 const binding = bindings[i];
                 const bindIdx = binding.binding;
-                const descriptorIndex = this._gpuDescriptorSet.descriptorIndices[bindIdx];
-                const descType = descriptors[descriptorIndex].type;
+                const descType = descriptors[i].type;
                 if (descType & DESCRIPTOR_BUFFER_TYPE) {
                     const defaultBuffer = device.defaultResource.buffer;
-                    let buffer = this._buffers[descriptorIndex] as WebGPUBuffer;
-                    if (!buffer || !buffer.gpuBuffer) {
-                        if (buffer) {
-                            buffer.resetChange();
-                            this._buffers[descriptorIndex] = null!;
-                        }
+                    let buffer = this._buffers[i] as WebGPUBuffer;
+                    if (!buffer?.gpuBuffer) {
+                        this._buffers[i] = null!;
                         buffer = defaultBuffer;
                     }
                     if (buffer === defaultBuffer
                         && (descType & DESCRIPTOR_STORAGE_BUFFER_TYPE)) {
-                        buffer = device.defaultResource.getStorageBuffer(bindIdx);
+                        buffer =  device.defaultResource.getStorageBuffer(bindIdx);
                     }
                     this._bindBufferEntry(binding, buffer);
                     if (descType & (DescriptorType.DYNAMIC_STORAGE_BUFFER | DescriptorType.DYNAMIC_UNIFORM_BUFFER)) {
@@ -186,14 +178,14 @@ export class WebGPUDescriptorSet extends DescriptorSet {
                     const isStorageImage = (descType & DescriptorType.STORAGE_IMAGE) === DescriptorType.STORAGE_IMAGE;
                     if (isStorageImage) {
                         // storage texture (compute read/write): bind the texture view, no sampler
-                        let currTex = this._textures[descriptorIndex] as WebGPUTexture;
+                        let currTex = this._textures[i] as WebGPUTexture;
                         if (!currTex || (currTex.hasChange && !currTex.gpuTexture)) {
                             currTex = device.defaultResource.texture;
                         }
                         this._bindTextureEntry(binding, currTex);
                     } else if ((descType & DescriptorType.SAMPLER) !== DescriptorType.SAMPLER) {
                         // sampled texture
-                        let currTex = this._textures[descriptorIndex] as WebGPUTexture;
+                        let currTex = this._textures[i] as WebGPUTexture;
                         // null or destroyed?
                         if (!currTex || (currTex.hasChange && !currTex.gpuTexture)) {
                             if (binding.viewDimension === ViewDimension.TEXCUBE) {
@@ -209,20 +201,21 @@ export class WebGPUDescriptorSet extends DescriptorSet {
                         && !((descType & DescriptorType.INPUT_ATTACHMENT) === DescriptorType.INPUT_ATTACHMENT
                             || (descType & DescriptorType.TEXTURE) === DescriptorType.TEXTURE)) {
                         // sampler
-                        const currSampler = (this._samplers[descriptorIndex] || device.defaultResource.sampler) as WebGPUSampler;
+                        const currSampler = (this._samplers[i] || device.defaultResource.sampler) as WebGPUSampler;
                         this._bindSamplerEntry(binding, currSampler);
                     }
                 }
             }
-
-            const nativeLayout = layout.gpuDescriptorSetLayout!.bindGroupLayout!;
-            this._gpuDescriptorSet.bindGroup = device.nativeDevice!.createBindGroup({
-                layout: nativeLayout,
-                entries: Array.from(this._bindGroupEntries.values()),
-            });
-            this._gpuDescriptorSet.bindGroupLayout = nativeLayout;
             this._isDirty = false;
+            this._createBindGroup();
         }
+    }
+
+    private _hasResourceChange (resource: WebGPUBuffer | WebGPUTexture | WebGPUSampler): boolean {
+        if (resource && resource.hasChange) {
+            return true;
+        }
+        return false;
     }
 
     private _isResourceChange (): boolean {
@@ -241,16 +234,32 @@ export class WebGPUDescriptorSet extends DescriptorSet {
                     ? defaults.getStorageBuffer(binding).gpuBuffer : buffer.gpuBuffer;
                 return !expected || cached?.buffer !== expected.gpuBuffer || cached?.offset !== expected.gpuOffset || cached?.size !== expected.size;
             }
-            const resource = (this._textures[index] || this._samplers[index]) as WebGPUTexture | WebGPUSampler | null;
-            return !!resource?.hasChange;
+            return this._hasResourceChange((this._textures[index] || this._samplers[index]) as WebGPUTexture | WebGPUSampler);
         });
     }
 
-    public prepare (force = false): void {
-        if (force) {
-            this._isDirty = true;
+    public prepare (force: boolean = false): void {
+        const gpuDescriptorSet = this._gpuDescriptorSet;
+        if (!gpuDescriptorSet) {
+            return;
         }
+        // Rebuild when forced, when the bind group has never been built, or when resources changed.
+        const breakUpdate = gpuDescriptorSet.bindGroup && !this._isResourceChange() && !force;
+        if (breakUpdate) return;
+        this._isDirty = true;
         this._applyBindGroup();
+    }
+
+    private _createBindGroup (): void {
+        const device = WebGPUDeviceManager.instance;
+        const nativeDevice = device.nativeDevice;
+        const layout = this._layout as WebGPUDescriptorSetLayout;
+        const bindGroup = nativeDevice?.createBindGroup({
+            layout: layout.gpuDescriptorSetLayout!.bindGroupLayout!,
+            entries: Array.from(this._bindGroupEntries.values()),
+        });
+        this._gpuDescriptorSet!.bindGroupLayout = layout.gpuDescriptorSetLayout!.bindGroupLayout!;
+        this._gpuDescriptorSet!.bindGroup = bindGroup!;
     }
 
     public update (): void {
