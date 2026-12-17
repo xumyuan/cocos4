@@ -6,7 +6,7 @@ import {
 } from '../../gfx';
 import { ComputeBirthBatchOffset, PARTICLE_COMPUTE_BIRTH_FLOATS, ParticleComputeBirthBatch } from './particle-compute-birth';
 import {
-    createParticleComputeDispatch, flushParticleComputeCommands, getParticleComputeBindingLayout,
+    afterParticleComputeSubmit, createParticleComputeDispatch, flushParticleComputeCommands, getParticleComputeBindingLayout,
     getParticleComputeProgram, migrateParticleBuffers, PARTICLE_COMPUTE_STATE_STRIDE, PARTICLE_COMPUTE_WORKGROUP_SIZE,
     prepareParticleComputeWrite, readParticleComputeCount, runParticleComputePass,
     validateParticleComputeBuffer, validateParticleComputeCapacity,
@@ -88,6 +88,7 @@ export class ParticleComputeSimulation {
     private readonly _stepPipelines = new Map<boolean, PipelineState>();
     private _lastSlot = ComputeSimControlOffset.SLOT_COUNT - 1;
     private _pendingPoolWrite = false;
+    private _pendingMigrationTarget: Buffer | null = null;
     private readonly _drawWords = new Uint32Array(5);
     private readonly _dummyVertices: Buffer;
     private readonly _dummyArguments: Buffer;
@@ -226,7 +227,19 @@ export class ParticleComputeSimulation {
         return this._resize(capacity, true);
     }
 
+    private _flushPendingMigration (destroying = false): void {
+        if (!this._pendingMigrationTarget) return;
+
+        // Resize reads this pool but must run after Initialize in the destination group.
+        flushParticleComputeCommands(this._device, this._pendingMigrationTarget);
+        if (!destroying) {
+            // A submission callback may have retired the source pool.
+            this._assertAlive();
+        }
+    }
+
     private _resize (capacity: number, emptyPool: boolean): ParticleComputeSimulation {
+        this._flushPendingMigration();
         flushParticleComputeCommands(this._device, this._state);
         const next = new ParticleComputeSimulation(this._device, capacity, 0, this._seed);
         try {
@@ -244,6 +257,15 @@ export class ParticleComputeSimulation {
                 next._epoch = this._epoch + 1;
                 return next;
             }
+
+            const target = next._state;
+            this._pendingMigrationTarget = target;
+            afterParticleComputeSubmit(this._device, target, () => {
+                if (this._pendingMigrationTarget === target) {
+                    this._pendingMigrationTarget = null;
+                }
+            });
+
             next._lastSlot = this._lastSlot;
             next._tick = this._tick;
             next._epoch = this._epoch;
@@ -293,6 +315,7 @@ export class ParticleComputeSimulation {
 
         const hasNoise = (moduleData[ComputeModuleOffset.FLAGS] & ComputeModuleFlag.NOISE) !== 0;
         const pipeline = this._getStepPipeline(hasNoise);
+        this._flushPendingMigration();
         if (this._pendingPoolWrite) {
             // Finish initialization before reusing its parameter buffer and descriptor set.
             flushParticleComputeCommands(this._device, this._state);
@@ -359,6 +382,7 @@ export class ParticleComputeSimulation {
         if (!Number.isFinite(initialTime)) {
             throw new RangeError('Invalid particle initial time');
         }
+        this._flushPendingMigration();
         flushParticleComputeCommands(this._device, this._state);
         this._bindOutput(this._dummyVertices, this._dummyArguments);
         this._lastSlot = ComputeSimControlOffset.SLOT_COUNT - 1;
@@ -383,6 +407,7 @@ export class ParticleComputeSimulation {
         if (this._destroyed) return;
 
         this._destroyed = true;
+        this._flushPendingMigration(true);
         flushParticleComputeCommands(this._device, this._state);
         this._stepPipelines.clear();
         for (let i = this._owned.length - 1; i >= 0; --i) {
