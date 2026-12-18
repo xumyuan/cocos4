@@ -1,8 +1,5 @@
 // Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
-
-const float HALF_PI = 1.5707963268;
-const float TWO_PI = 6.28318530718;
-const float EPSILON = 0.000001;
+#include <common/common-define>
 
 float birthRead(uint base, uint offset) {
     return uintBitsToFloat(birthWords[base + offset]);
@@ -24,10 +21,6 @@ float birthRandom(inout uint seed) {
 vec3 birthNormal(vec3 v) {
     float n = length(v);
     return n > 0.0 ? v / n : vec3(0.0);
-}
-
-vec3 birthRotate(vec4 q, vec3 v) {
-    return dot(q, q) * v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
 }
 
 vec3 birthToEuler(vec4 q) {
@@ -100,7 +93,7 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, float
             }
         } else {
             float z = birthRandom(randomState) * 2.0 - 1.0;
-            float theta = birthRandom(randomState) * TWO_PI;
+            float theta = birthRandom(randomState) * PI2;
             float r = sqrt(max(0.0, 1.0 - z * z));
             pos = vec3(r * cos(theta), r * sin(theta), z);
             pos *= emitLocation == PARTICLE_EMIT_FROM_SHELL ? radius : mix(radius * (1.0 - thickness), radius, birthRandom(randomState));
@@ -116,8 +109,10 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, float
         }
 
         vec4 shapeQ = birthVec4(birthBase, PARTICLE_BIRTH_SHAPE_ROTATION);
-        dir = birthRotate(shapeQ, dir);
-        pos = birthRotate(shapeQ, pos * birthVec3(birthBase, PARTICLE_BIRTH_SCALE)) + birthVec3(birthBase, PARTICLE_BIRTH_POSITION);
+        rotateVecFromQuat(dir, shapeQ);
+        pos *= birthVec3(birthBase, PARTICLE_BIRTH_SCALE);
+        rotateVecFromQuat(pos, shapeQ);
+        pos += birthVec3(birthBase, PARTICLE_BIRTH_POSITION);
 
         float sphericalDirection = birthRead(birthBase, PARTICLE_BIRTH_SPHERICAL_DIRECTION_AMOUNT);
         if (sphericalDirection > 0.0) {
@@ -133,7 +128,7 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, float
             birthVec4(birthBase, PARTICLE_BIRTH_WORLD_MATRIX_W)
         );
         pos = (world * vec4(pos, 1.0)).xyz;
-        dir = birthRotate(birthVec4(birthBase, PARTICLE_BIRTH_WORLD_ROTATION), dir);
+        rotateVecFromQuat(dir, birthVec4(birthBase, PARTICLE_BIRTH_WORLD_ROTATION));
     }
 
     float time = birthRead(birthBase, PARTICLE_BIRTH_NORMALIZED_TIME);
@@ -148,7 +143,7 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, float
     ccInitializeParticleModules(p, handle, time, initialRand);
 
     if (shaped && birthRead(birthBase, PARTICLE_BIRTH_ALIGN_TO_DIRECTION) > 0.5 && dot(dir, dir) > 0.0) {
-        vec3 e = birthToEuler(normalize(ccQuaternionMultiply(birthAlign(dir), ccQuaternionFromEuler(p.rotation.xyz))));
+        vec3 e = birthToEuler(normalize(quatMultiply(birthAlign(dir), quaternionFromEuler(p.rotation.xyz))));
         p.rotation = vec4(e, 0.0);
     }
 
@@ -163,7 +158,7 @@ float batchAngle(uint snapshot, inout float total, inout float last) {
         uint shape = uint(birthRead(snapshot, PARTICLE_BIRTH_SHAPE_TYPE));
 
         if ((shape == PARTICLE_SHAPE_CIRCLE || shape == PARTICLE_SHAPE_CONE) && mode != PARTICLE_ARC_MODE_RANDOM) {
-            total += TWO_PI * birthRead(snapshot, PARTICLE_BIRTH_ARC_SPEED) * (now - last);
+            total += PI2 * birthRead(snapshot, PARTICLE_BIRTH_ARC_SPEED) * (now - last);
             angle = total;
 
             float arc = birthRead(snapshot, PARTICLE_BIRTH_ARC);

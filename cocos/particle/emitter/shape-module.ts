@@ -123,6 +123,9 @@ export default class ShapeModule {
         this._arc = toRadian(val);
     }
 
+    /** @engineInternal */
+    public get arcRadians (): number { return this._arc; }
+
     /**
      * @en The angle of the Cone.<bg>
      * Define how the cone opening and closing.
@@ -143,6 +146,9 @@ export default class ShapeModule {
     set angle (val) {
         this._angle = toRadian(val);
     }
+
+    /** @engineInternal */
+    public get angleRadians (): number { return this._angle; }
 
     @serializable
     private _enable = false;

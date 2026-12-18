@@ -1,7 +1,7 @@
 /* Copyright (c) 2026 Xiamen Yaji Software Co., Ltd. */
 
 import { EDITOR_NOT_IN_PREVIEW } from 'internal:constants';
-import { cclegacy, Mat4, Quat, v3, Vec2, Vec3, Vec4, warn } from '../../core';
+import { cclegacy, Mat4, nextPow2, Quat, v3, Vec2, Vec3, Vec4, warn } from '../../core';
 import { API, Attribute, AttributeName, deviceManager, Format, FormatInfos } from '../../gfx';
 import { builtinResMgr } from '../../asset/asset-manager';
 import { Material, type Texture2D } from '../../asset/assets';
@@ -18,7 +18,7 @@ import ParticleComputeModel from '../models/particle-compute-model';
 import { afterParticleComputeSubmit } from '../compute/particle-compute-effect';
 import { ParticleComputeSimulation } from '../compute/particle-compute-simulation';
 import { ParticleLifetimeWindow } from '../compute/particle-compute-lifetime';
-import { compileParticleComputeBirth, ParticleComputeBirthBatch } from '../compute/particle-compute-birth';
+import { compileParticleComputeBirth, MAX_BIRTH_BATCHES, ParticleComputeBirthBatch } from '../compute/particle-compute-birth';
 import { compileParticleComputeModules } from '../compute/particle-compute-modules';
 import { ParticleComputeModuleConfigTracker } from '../compute/compute-config-key';
 
@@ -26,23 +26,13 @@ const _gravityVec = new Vec3();
 const _gravityMatrix = new Mat4();
 const INITIAL_CAPACITY = 64;
 const DRAIN_POLL_INTERVAL = 15;
-const MAX_BIRTH_BATCHES = 1024;
 
 /** GPU time values are f32; anything that overflows or is NaN becomes 0. */
 function finiteF32 (value: number): number {
     return Number.isFinite(Math.fround(value)) ? value : 0;
 }
 
-function sameModuleData (previous: Uint32Array, next: Uint32Array): boolean {
-    if (previous.length !== next.length) return false;
-
-    for (let i = 0; i < next.length; ++i) {
-        if (previous[i] !== next[i]) return false;
-    }
-    return true;
-}
-
-function sameBirthData (previous: Float32Array, next: Float32Array): boolean {
+function sameData (previous: ArrayLike<number>, next: ArrayLike<number>): boolean {
     if (previous.length !== next.length) return false;
 
     for (let i = 0; i < next.length; ++i) {
@@ -457,7 +447,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
         const batch = compileParticleComputeBirth(ps, Math.ceil(count), dt);
         const last = this._births.length > 0 ? this._births[this._births.length - 1] : null;
-        if (last && sameBirthData(last.data, batch.data)) {
+        if (last && sameData(last.data, batch.data)) {
             this._births[this._births.length - 1] = { count: last.count + batch.count, data: last.data };
         } else if (this._births.length >= MAX_BIRTH_BATCHES) {
             if (!this._birthOverflowWarned) {
@@ -581,7 +571,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         const needed = Math.min(this._maxCapacity, liveBound + requested);
         if (needed <= previous.capacity) return;
 
-        const target = Math.min(this._maxCapacity, Math.max(previous.capacity * 2, 2 ** Math.ceil(Math.log2(needed))));
+        const target = Math.min(this._maxCapacity, Math.max(previous.capacity * 2, nextPow2(needed)));
         const device = deviceManager.gfxDevice;
         const emptyPool = previous.activeBound === 0;
         const next = emptyPool
@@ -661,7 +651,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
         try {
             const next = compileParticleComputeModules(ps, this._moduleOptions).data;
-            if (previous && sameModuleData(previous, next)) return previous;
+            if (previous && sameData(previous, next)) return previous;
 
             this._compiledModuleData = next;
             ++this._moduleVersion;

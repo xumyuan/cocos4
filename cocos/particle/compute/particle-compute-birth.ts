@@ -1,10 +1,14 @@
 /* Copyright (c) 2026 Xiamen Yaji Software Co., Ltd. */
 
-import { Mat4, Quat } from '../../core';
-import { ParticleSpace } from '../enum';
+import { Mat4, Quat, Vec3 } from '../../core';
+import { ParticleArcMode, ParticleShapeType, ParticleSpace } from '../enum';
 import type { ParticleSystem } from '../particle-system';
 
+const _worldMatrix = new Mat4();
+const _rotation = new Quat();
+
 export const PARTICLE_COMPUTE_BIRTH_FLOATS = 64;
+export const MAX_BIRTH_BATCHES = 1024;
 
 export const ComputeBirthOffset = {
     EMIT_DT: 0,
@@ -63,37 +67,35 @@ export function compileParticleComputeBirth (ps: ParticleSystem, count: number, 
     data[offsets.WORLD_SPACE] = world ? 1 : 0;
     data[offsets.TIME] = ps.time;
 
-    const shapeRotation = new Quat();
     if (shape?.enable) {
-        data[offsets.SHAPE_TYPE] = shape.shapeType;
+        const { shapeType, arcMode, rotation } = shape;
+        data[offsets.SHAPE_TYPE] = shapeType;
         data[offsets.EMIT_FROM] = shape.emitFrom;
         data[offsets.RADIUS] = shape.radius;
         data[offsets.RADIUS_THICKNESS] = shape.radiusThickness;
-        data[offsets.ANGLE] = shape.angle * Math.PI / 180;
+        data[offsets.ANGLE] = shape.angleRadians;
         data[offsets.LENGTH] = shape.length;
-        data[offsets.ARC] = shape.arc * Math.PI / 180;
-        data[offsets.ARC_MODE] = shape.arcMode;
+        data[offsets.ARC] = shape.arcRadians;
+        data[offsets.ARC_MODE] = arcMode;
         data[offsets.RANDOM_POSITION_AMOUNT] = shape.randomPositionAmount;
         data[offsets.SPHERICAL_DIRECTION_AMOUNT] = shape.sphericalDirectionAmount;
         data[offsets.ALIGN_TO_DIRECTION] = shape.alignToDirection ? 1 : 0;
-        data.set([shape.scale.x, shape.scale.y, shape.scale.z], offsets.SCALE);
-        data.set([shape.position.x, shape.position.y, shape.position.z], offsets.POSITION);
-        Quat.fromEuler(shapeRotation, shape.rotation.x, shape.rotation.y, shape.rotation.z);
-        data.set([shape.boxThickness.x, shape.boxThickness.y, shape.boxThickness.z], offsets.BOX_THICKNESS);
-        data[offsets.ARC_SPREAD] = shape.arcSpread;
-        data[offsets.ARC_SPEED] = shape.arcSpeed.evaluate(ps.time, 1);
-    } else {
-        data.set([1, 1, 1], offsets.SCALE);
-    }
-    Quat.toArray(data, shapeRotation, offsets.SHAPE_ROTATION);
+        Vec3.toArray(data, shape.scale, offsets.SCALE);
+        Vec3.toArray(data, shape.position, offsets.POSITION);
+        Quat.toArray(data, Quat.fromEuler(_rotation, rotation.x, rotation.y, rotation.z), offsets.SHAPE_ROTATION);
+        Vec3.toArray(data, shape.boxThickness, offsets.BOX_THICKNESS);
 
-    const matrix = new Mat4();
-    const rotation = new Quat();
-    if (world) {
-        ps.node.getWorldMatrix(matrix);
-        ps.node.getWorldRotation(rotation);
+        data[offsets.ARC_SPREAD] = shape.arcSpread;
+        if ((shapeType === ParticleShapeType.Circle || shapeType === ParticleShapeType.Cone) && arcMode !== ParticleArcMode.Random) {
+            data[offsets.ARC_SPEED] = shape.arcSpeed.evaluate(ps.time, 1);
+        }
+    } else {
+        Vec3.toArray(data, Vec3.ONE, offsets.SCALE);
+        Quat.toArray(data, Quat.IDENTITY, offsets.SHAPE_ROTATION);
     }
-    Mat4.toArray(data, matrix, offsets.WORLD_MATRIX);
-    Quat.toArray(data, rotation, offsets.WORLD_ROTATION);
+
+    Mat4.toArray(data, world ? ps.node.getWorldMatrix(_worldMatrix) : Mat4.IDENTITY, offsets.WORLD_MATRIX);
+    Quat.toArray(data, world ? ps.node.getWorldRotation(_rotation) : Quat.IDENTITY, offsets.WORLD_ROTATION);
+
     return { count, data };
 }

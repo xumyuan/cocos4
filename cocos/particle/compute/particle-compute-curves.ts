@@ -4,6 +4,7 @@ import CurveRange from '../animator/curve-range';
 import GradientRange from '../animator/gradient-range';
 import { Gradient } from '../../core/curves/gradient';
 import { Color } from '../../core/math/color';
+import type { IColorLike } from '../../core/math/type-define';
 import { RealCurve } from '../../core/curves/curve';
 import { compileScalar, sampledScalar } from './particle-compute-scalar';
 import { floatWord, ScalarTier } from './particle-compute-curve-layout';
@@ -22,12 +23,7 @@ export interface ComputeScalarCurve {
     evaluate(time: number, randomRatio: number): number;
 }
 
-export interface ComputeColor {
-    readonly r: number;
-    readonly g: number;
-    readonly b: number;
-    readonly a: number;
-}
+export type ComputeColor = Readonly<IColorLike>;
 
 export interface ComputeGradient {
     readonly mode: number;
@@ -212,7 +208,7 @@ export class ParticleComputeCurvePacker {
         const source = Object.assign(new Gradient(), g);
         const out = new Color();
         const count = this._optimize ? 129 : this.samples;
-        return this.append([1, count, ...Array.from({ length: count }, (_, i) => rgba(source.evaluateFast(out, i / (count - 1))))]);
+        return this.append([1, count, ...Array.from({ length: count }, (_, i) => Color.toUint32(source.evaluateFast(out, i / (count - 1))))]);
     }
 
     public color (range?: ComputeColorRange | null): number {

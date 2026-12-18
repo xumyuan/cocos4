@@ -395,15 +395,18 @@ export default class ParticleSystemRenderer {
 
         try {
             const processor = this._createProcessor(backend);
-            if (this._particleSystem.processor) {
+            const previous = this._particleSystem.processor;
+            if (previous) {
                 if (this._particleSystem._trailModule) {
                     this._particleSystem._trailModule._detachFromScene();
-                    this._particleSystem._trailModule.clear();
                     this._particleSystem._trailModule.destroy();
                 }
-                this._particleSystem.processor.detachFromScene();
-                this._particleSystem.processor.clear();
-                this._particleSystem.processor.onDestroy();
+                previous.detachFromScene();
+                // Compute clear() can allocate a smaller pool that would be destroyed immediately.
+                if (this.activeSimulationBackend !== ParticleSimulationBackend.ComputeGPU) {
+                    previous.clear();
+                }
+                previous.onDestroy();
                 this._particleSystem.processor = null!;
             }
             const useGPU = processor instanceof ParticleSystemRendererGPU;
@@ -418,8 +421,13 @@ export default class ParticleSystemRenderer {
                 this._particleSystem._trailModule.updateMaterial();
             }
             (this._particleSystem as any).bindModule();
-            if (!this._particleSystem._resumePendingEnable()) {
+            if (this._particleSystem._resumePendingEnable()) return;
+
+            if (this._particleSystem.enabledInHierarchy) {
                 this._particleSystem.processor.onEnable();
+            } else {
+                // Trail initialization attaches its model even when the component is disabled.
+                this._particleSystem._trailModule?._detachFromScene();
             }
         } catch (error) {
             this._processorInitFailed = !this._particleSystem.processor;

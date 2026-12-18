@@ -1,10 +1,11 @@
 /* Copyright (c) 2026 Xiamen Yaji Software Co., Ltd. */
 
+import { nextPow2 } from '../../core';
 import {
     API, Buffer, BufferInfo, BufferUsageBit, DescriptorSet,
     DescriptorSetInfo, Device, DispatchInfo, MemoryUsageBit, PipelineState,
 } from '../../gfx';
-import { ComputeBirthBatchOffset, PARTICLE_COMPUTE_BIRTH_FLOATS, ParticleComputeBirthBatch } from './particle-compute-birth';
+import { ComputeBirthBatchOffset, MAX_BIRTH_BATCHES, PARTICLE_COMPUTE_BIRTH_FLOATS, ParticleComputeBirthBatch } from './particle-compute-birth';
 import {
     afterParticleComputeSubmit, createParticleComputeDispatch, flushParticleComputeCommands, getParticleComputeBindingLayout,
     getParticleComputeProgram, migrateParticleBuffers, PARTICLE_COMPUTE_STATE_STRIDE, PARTICLE_COMPUTE_WORKGROUP_SIZE,
@@ -29,7 +30,6 @@ export const ComputeSimControlOffset = {
     HEADER_WORDS: 17,
 } as const;
 
-const MAX_BATCHES = 1024;
 const INITIAL_BIRTH_BATCHES = 8;
 const BIRTH_BATCH_WORDS = ComputeBirthBatchOffset.HEADER_WORDS + PARTICLE_COMPUTE_BIRTH_FLOATS; // 4 + 64 = 68
 const DEFAULT_GRAVITY: readonly [number, number, number] = [0, -9.8, 0];
@@ -288,7 +288,7 @@ export class ParticleComputeSimulation {
         output?: ParticleRenderOutput,
     ): void {
         this._assertAlive();
-        if (batches.length > MAX_BATCHES) {
+        if (batches.length > MAX_BIRTH_BATCHES) {
             throw new RangeError('Too many emit batches in one particle update');
         }
 
@@ -456,7 +456,7 @@ export class ParticleComputeSimulation {
     private _ensureBirthCapacity (batchCount: number): void {
         if (batchCount * BIRTH_BATCH_WORDS <= this._birthWords.length) return;
 
-        const capacity = 2 ** Math.ceil(Math.log2(batchCount));
+        const capacity = nextPow2(batchCount);
         const words = new Uint32Array(capacity * BIRTH_BATCH_WORDS);
         this._births = this._replaceStorage(this._births, words.byteLength, this._shared.bindings.BirthWords);
         this._birthWords = words;

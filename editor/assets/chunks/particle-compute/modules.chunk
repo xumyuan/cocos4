@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
 #pragma define-meta CC_PARTICLE_HAS_NOISE
+#include <common/math/transform>
 #include <particle-compute/curves>
 
 // Keep in sync with ParticleModuleRandSeed in cocos/particle/enum.ts.
@@ -12,23 +13,6 @@ const uint PARTICLE_ROTATION_RANDOM_SEED_OFFSET = 125292u;
 const uint PARTICLE_VELOCITY_X_RANDOM_SEED_OFFSET = 197866u;
 const uint PARTICLE_VELOCITY_Y_RANDOM_SEED_OFFSET = 156497u;
 const uint PARTICLE_VELOCITY_Z_RANDOM_SEED_OFFSET = 984136u;
-
-vec4 ccQuaternionMultiply(vec4 a, vec4 b) {
-    return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
-}
-
-vec4 ccQuaternionFromEuler(vec3 radians) {
-    vec3 s = sin(radians * 0.5);
-    vec3 c = cos(radians * 0.5);
-
-    // Cocos Quat.fromEuler: YZX order (not a generic XYZ replacement).
-    return vec4(
-        s.x * c.y * c.z + c.x * s.y * s.z,
-        c.x * s.y * c.z + s.x * c.y * s.z,
-        c.x * c.y * s.z - s.x * s.y * c.z,
-        c.x * c.y * c.z - s.x * s.y * s.z
-    );
-}
 
 vec3 ccCurveAxes(uint firstAxis, float time, vec3 randomRatios, uint begin, uint end) {
     vec3 values = vec3(0.0);
@@ -221,7 +205,7 @@ void ccApplyParticleModules(inout ParticleState p, uint handle, uint flags, floa
             } else if (renderMode == PARTICLE_RENDER_MODE_HORIZONTAL_BILLBOARD || renderMode == PARTICLE_RENDER_MODE_VERTICAL_BILLBOARD) {
                 initialEuler.xy = vec2(0.0);
             }
-            p.startRotation = ccQuaternionFromEuler(initialEuler);
+            p.startRotation = quaternionFromEuler(initialEuler);
             p.colorSeedFlags.w |= PARTICLE_STATE_FLAG_ROTATION_INITIALIZED;
         }
 
@@ -229,8 +213,8 @@ void ccApplyParticleModules(inout ParticleState p, uint handle, uint flags, floa
             && renderMode != PARTICLE_RENDER_MODE_HORIZONTAL_BILLBOARD && renderMode != PARTICLE_RENDER_MODE_VERTICAL_BILLBOARD;
         vec3 angles = ccCurveAxes(PARTICLE_MODULE_ROTATION_X, t, vec3(randomRatio), rotateXY ? 0u : 2u, 3u);
 
-        p.deltaRotation = normalize(ccQuaternionMultiply(p.deltaRotation, ccQuaternionFromEuler(angles * dt)));
-        vec4 q = normalize(ccQuaternionMultiply(p.startRotation, p.deltaRotation));
+        p.deltaRotation = normalize(quatMultiply(p.deltaRotation, quaternionFromEuler(angles * dt)));
+        vec4 q = normalize(quatMultiply(p.startRotation, p.deltaRotation));
         if (renderMode == PARTICLE_RENDER_MODE_STRETCHED_BILLBOARD) {
             q = vec4(0.0, 0.0, 0.0, 1.0);
         }
