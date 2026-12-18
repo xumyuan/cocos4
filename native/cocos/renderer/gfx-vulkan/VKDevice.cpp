@@ -315,7 +315,7 @@ bool CCVKDevice::doInit(const DeviceInfo & /*info*/) {
     _caps.maxUniformBufferBindings = limits.maxDescriptorSetUniformBuffers;
     _caps.maxUniformBlockSize = limits.maxUniformBufferRange;
     _caps.maxShaderStorageBlockSize = limits.maxStorageBufferRange;
-    _caps.maxShaderStorageBufferBindings = limits.maxDescriptorSetStorageBuffers;
+    _caps.maxShaderStorageBufferBindings = std::min(limits.maxPerStageDescriptorStorageBuffers, limits.maxDescriptorSetStorageBuffers);
     _caps.maxTextureUnits = limits.maxDescriptorSetSampledImages;
     _caps.maxVertexTextureUnits = limits.maxPerStageDescriptorSampledImages;
     _caps.maxColorRenderTargets = limits.maxColorAttachments;
@@ -709,6 +709,8 @@ void CCVKDevice::present() {
         }
     }
 
+    // The present operation consumed these waits. Offscreen submissions have no acquire semaphore.
+    queue->gpuQueue()->lastSignaledSemaphores.clear();
     _gpuDevice->curBackBufferIndex = (_gpuDevice->curBackBufferIndex + 1) % _gpuDevice->backBufferCount;
 
     uint32_t fenceCount = gpuFencePool()->size();

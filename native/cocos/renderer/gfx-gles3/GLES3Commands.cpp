@@ -1754,6 +1754,10 @@ void completeBarrier(GLES3GPUGeneralBarrier *barrier) {
 
 void cmdFuncGLES3CreateGeneralBarrier(GLES3Device * /*device*/, GLES3GPUGeneralBarrier *barrier) {
     completeBarrier(barrier);
+    if (hasFlag(barrier->prevAccesses, AccessFlagBit::COMPUTE_SHADER_WRITE)) {
+        barrier->glBarriers |= barrier->glBarriersByRegion;
+        barrier->glBarriersByRegion = 0;
+    }
 }
 
 void cmdFuncGLES3CreateQueryPool(GLES3Device * /*device*/, GLES3GPUQueryPool *gpuQueryPool) {

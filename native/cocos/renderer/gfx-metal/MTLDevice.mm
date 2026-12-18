@@ -44,6 +44,7 @@
 #import "MTLTexture.h"
 #import "base/Log.h"
 #import "profiler/Profiler.h"
+#include <algorithm>
 #import <thread>
 
 namespace cc {
@@ -98,10 +99,17 @@ bool CCMTLDevice::doInit(const DeviceInfo &info) {
     _caps.maxColorRenderTargets = mu::getMaxColorRenderTarget(gpuFamily);
     _caps.uboOffsetAlignment = mu::getMinBufferOffsetAlignment(gpuFamily);
     _caps.maxComputeWorkGroupInvocations = mu::getMaxThreadsPerGroup(gpuFamily);
+    const MTLSize maxThreads = mtlDevice.maxThreadsPerThreadgroup;
+    _caps.maxComputeWorkGroupSize = {static_cast<uint32_t>(maxThreads.width), static_cast<uint32_t>(maxThreads.height),
+                                     static_cast<uint32_t>(maxThreads.depth)};
     _caps.maxFragmentUniformVectors = 256;
     _caps.maxVertexUniformVectors = 256;
     _caps.maxUniformBufferBindings = mu::getMaxUniformBufferBindings(gpuFamily);
     _maxBufferBindingIndex = mu::getMaxEntriesInBufferArgumentTable(gpuFamily);
+    _caps.maxShaderStorageBufferBindings = _maxBufferBindingIndex;
+    if (@available(iOS 12.0, macOS 10.14, *)) {
+        _caps.maxShaderStorageBlockSize = static_cast<uint32_t>(std::min<NSUInteger>(mtlDevice.maxBufferLength, UINT32_MAX));
+    }
     _icbSuppored = mu::isIndirectCommandBufferSupported(MTLFeatureSet(_mtlFeatureSet));
     _isSamplerDescriptorCompareFunctionSupported = mu::isSamplerDescriptorCompareFunctionSupported(gpuFamily);
 

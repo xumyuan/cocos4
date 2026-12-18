@@ -151,6 +151,10 @@ void CCMTLCommandBuffer::end() {
 
     _commandBufferBegan = false;
 
+    if (_computeEncoder.isInitialized()) {
+        _computeEncoder.endEncoding();
+    }
+
     if (_gpuCommandBufferObj->isSecondary) {
         // Secondary command buffer should end encoding here
         _renderEncoder.endEncoding();
@@ -340,6 +344,9 @@ void CCMTLCommandBuffer::endMarker() {
 }
 
 void CCMTLCommandBuffer::afterCommit() {
+    // Only rendered frames have a matching semaphore signal in onPresentCompleted.
+    const bool computeOnly = _firstRenderPass && _gpuCommandBufferObj->pipelineState &&
+                             _gpuCommandBufferObj->pipelineState->getBindPoint() == PipelineBindPoint::COMPUTE;
     _gpuCommandBufferObj->renderPass = nullptr;
     _gpuCommandBufferObj->fbo = nullptr;
     _gpuCommandBufferObj->inputAssembler = nullptr;
@@ -348,7 +355,7 @@ void CCMTLCommandBuffer::afterCommit() {
         [_gpuCommandBufferObj->mtlCommandBuffer release];
         _gpuCommandBufferObj->mtlCommandBuffer = nil;
     }
-    _inFlightSem->wait();
+    if (!computeOnly) _inFlightSem->wait();
 }
 
 void CCMTLCommandBuffer::updateDepthStencilState(uint32_t index, MTLRenderPassDescriptor *descriptor) {
@@ -857,8 +864,8 @@ void CCMTLCommandBuffer::execute(CommandBuffer *const *commandBuffs, uint32_t co
 void CCMTLCommandBuffer::bindDescriptorSets() {
     CCMTLInputAssembler *inputAssembler = _gpuCommandBufferObj->inputAssembler;
     CCMTLGPUPipelineState *pipelineStateObj = _gpuCommandBufferObj->pipelineState->getGPUPipelineState();
-    const auto &vertexBuffers = inputAssembler->getVertexBuffers();
     for (const auto &bindingInfo : pipelineStateObj->vertexBufferBindingInfo) {
+        const auto &vertexBuffers = inputAssembler->getVertexBuffers();
         auto index = std::get<0>(bindingInfo);
         auto stream = std::get<1>(bindingInfo);
         static_cast<CCMTLBuffer *>(vertexBuffers[stream])->encodeBuffer(_renderEncoder, 0, index, ShaderStageFlagBit::VERTEX);
