@@ -465,6 +465,10 @@ void CCVKCommandBuffer::draw(const DrawInfo &info) {
 
     if (gpuIndirectBuffer) {
         uint32_t drawInfoCount = gpuIndirectBuffer->range / gpuIndirectBuffer->gpuBuffer->stride;
+        if (gpuIndirectBuffer->gpuBuffer->gpuIndexedIndirect) {
+            // Instance and triangle counts are only known to the GPU.
+            _numDrawCalls += drawInfoCount;
+        }
         CCVKGPUDevice *gpuDevice = CCVKDevice::getInstance()->gpuDevice();
         VkDeviceSize offset = gpuIndirectBuffer->getStartOffset(gpuDevice->curBackBufferIndex);
         if (gpuDevice->useMultiDrawIndirect) {

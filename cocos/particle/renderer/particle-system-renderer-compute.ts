@@ -2,7 +2,7 @@
 
 import { EDITOR_NOT_IN_PREVIEW } from 'internal:constants';
 import { cclegacy, Mat4, nextPow2, Quat, v3, Vec2, Vec3, Vec4, warn } from '../../core';
-import { API, Attribute, AttributeName, deviceManager, Format, FormatInfos } from '../../gfx';
+import { Attribute, AttributeName, deviceManager, Format, FormatInfos } from '../../gfx';
 import { builtinResMgr } from '../../asset/asset-manager';
 import { Material, type Texture2D } from '../../asset/assets';
 import type { Pass } from '../../render-scene';
@@ -15,7 +15,7 @@ import type { ParticleSystem } from '../particle-system';
 import ParticleSystemRenderer from './particle-system-renderer-data';
 import { type ParticleCountInfo, ParticleSystemRendererBase } from './particle-system-renderer-base';
 import ParticleComputeModel from '../models/particle-compute-model';
-import { afterParticleComputeSubmit } from '../compute/particle-compute-effect';
+import { flushParticleComputeCommands } from '../compute/particle-compute-effect';
 import { ParticleComputeSimulation } from '../compute/particle-compute-simulation';
 import { ParticleLifetimeWindow } from '../compute/particle-compute-lifetime';
 import { compileParticleComputeBirth, MAX_BIRTH_BATCHES, ParticleComputeBirthBatch } from '../compute/particle-compute-birth';
@@ -357,9 +357,6 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
     public constructor (info: ParticleSystemRenderer) {
         super(info);
-        if (deviceManager.gfxDevice.gfxAPI !== API.WEBGPU) {
-            throw new Error('Compute particles require WebGPU');
-        }
         this._useInstance = true;
 
         // BEGIN verbatim copy from particle-system-renderer-cpu.ts
@@ -580,6 +577,9 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         try {
             if (emptyPool) {
                 next.syncTick(previous.tickId);
+            } else {
+                // Submit the migration before resizing the model or publishing the new pool.
+                flushParticleComputeCommands(device, next.stateBuffer);
             }
             this._model?.setCapacity(target);
         } catch (error) {
@@ -588,15 +588,11 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
         }
 
         this._simulation = next;
+        this._bindState();
         if (target === this._maxCapacity) {
             this._lifetimeWindow.clear();
         }
-        this._bindState();
-        if (emptyPool) {
-            previous.destroy();
-        } else {
-            afterParticleComputeSubmit(device, next.stateBuffer, () => previous.destroy());
-        }
+        previous.destroy();
     }
 
     private _bindState (): void {

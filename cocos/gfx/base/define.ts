@@ -117,6 +117,7 @@ export enum Feature {
     RASTERIZATION_ORDER_NOCOHERENT,
 
     MULTI_SAMPLE_RESOLVE_DEPTH_STENCIL,   // resolve depth stencil
+    GPU_INDEXED_INDIRECT,
     COUNT,
 }
 
@@ -360,6 +361,8 @@ export enum BufferUsageBit {
 export enum BufferFlagBit {
     NONE = 0,
     ENABLE_STAGING_WRITE = 0x01,
+    /** One indexed draw command written by compute, with a GPU-owned instance count. */
+    GPU_INDEXED_INDIRECT = 0x02,
 }
 
 export enum MemoryAccessBit {
@@ -1562,8 +1565,6 @@ export class InputAssemblerInfo {
         public vertexBuffers: Buffer[] = [],
         public indexBuffer: Buffer | null = null,
         public indirectBuffer: Buffer | null = null,
-        /** Draw one GPU-written indexed command at the start of indirectBuffer. */
-        public gpuIndexedIndirect = false,
     ) {}
 
     public copy (info: Readonly<InputAssemblerInfo>): InputAssemblerInfo {
@@ -1571,7 +1572,6 @@ export class InputAssemblerInfo {
         this.vertexBuffers = info.vertexBuffers.slice();
         this.indexBuffer = info.indexBuffer;
         this.indirectBuffer = info.indirectBuffer;
-        this.gpuIndexedIndirect = info.gpuIndexedIndirect;
         return this;
     }
 }

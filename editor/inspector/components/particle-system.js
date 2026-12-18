@@ -2,8 +2,9 @@
 
 const propUtils = require('../utils/prop');
 
-const COMPUTE_BACKEND_TIP = 'On WebGPU, Compute GPU uses the particle-compute feature, the custom render pipeline and CPU particle materials. '
-    + 'On other graphics backends, particles run on the CPU in the editor Scene and at runtime.';
+const COMPUTE_BACKEND_TIP = 'Compute GPU uses the particle-compute feature, the custom render pipeline and CPU particle materials. '
+    + 'Supported backends include WebGPU, Vulkan, Metal and OpenGL ES 3.1 or later. '
+    + 'On unsupported devices, particles run on the CPU in the editor Scene and at runtime.';
 
 exports.template = /* html*/`
 <div class="particle-system-component">

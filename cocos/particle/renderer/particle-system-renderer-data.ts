@@ -29,7 +29,8 @@ import { ParticleAlignmentSpace, ParticleRenderMode, ParticleSimulationBackend }
 import ParticleSystemRendererCPU from './particle-system-renderer-cpu';
 import ParticleSystemRendererGPU from './particle-system-renderer-gpu';
 import { director } from '../../game/director';
-import { API, Device, Format, FormatFeatureBit } from '../../gfx';
+import { Device, Format, FormatFeatureBit } from '../../gfx';
+import { supportsParticleCompute } from '../particle-compute-support';
 import { errorID, warnID, cclegacy } from '../../core';
 
 import type { ParticleSystem } from '../particle-system';
@@ -38,23 +39,15 @@ import type { ParticleSystemRendererBase } from './particle-system-renderer-base
 type ComputeRendererFactory = (info: ParticleSystemRenderer) => ParticleSystemRendererBase;
 let computeRendererFactory: ComputeRendererFactory | null = null;
 
-/** The optional particle-compute feature registers itself without coupling legacy particle builds to WebGPU. */
+/** The optional particle-compute feature registers itself independently of legacy particle builds. */
 export function registerParticleComputeRendererFactory (factory: ComputeRendererFactory): void {
     computeRendererFactory = factory;
 }
 
-const MIN_COMPUTE_STORAGE_BUFFER_BINDINGS = 6;
-
 function resolveComputeBackend (requested: ParticleSimulationBackend): ParticleSimulationBackend {
     if (requested !== ParticleSimulationBackend.ComputeGPU) return requested;
 
-    const device = director.root?.device;
-    if (device?.gfxAPI !== API.WEBGPU) return ParticleSimulationBackend.CPU;
-
-    const maxStorageBindings = device.capabilities?.maxShaderStorageBufferBindings ?? 0;
-    if (maxStorageBindings > 0 && maxStorageBindings < MIN_COMPUTE_STORAGE_BUFFER_BINDINGS) {
-        return ParticleSimulationBackend.CPU;
-    }
+    if (!supportsParticleCompute(director.root?.device)) return ParticleSimulationBackend.CPU;
 
     if (!computeRendererFactory) {
         throw new Error('Compute particles require the particle-compute engine feature');

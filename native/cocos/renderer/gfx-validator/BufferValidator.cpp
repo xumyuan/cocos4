@@ -60,6 +60,10 @@ void BufferValidator::doInit(const BufferInfo &info) {
     CC_ASSERT_NE(info.memUsage, MemoryUsageBit::NONE);
     CC_ASSERT(info.size);
     CC_ASSERT(info.size / info.stride * info.stride == info.size);
+    if (hasFlag(info.flags, BufferFlagBit::GPU_INDEXED_INDIRECT)) {
+        CC_ASSERT(hasAllFlags(info.usage, BufferUsageBit::STORAGE | BufferUsageBit::INDIRECT));
+        CC_ASSERT(info.stride == 5 * sizeof(uint32_t) && info.size == info.stride);
+    }
 
     _initStack = utils::getStacktraceJS();
     _creationFrame = DeviceValidator::getInstance()->currentFrame();
@@ -130,6 +134,12 @@ void BufferValidator::doDestroy() {
     _actor->destroy();
 }
 
+void BufferValidator::readUint32(uint32_t offset, CounterCallback callback) {
+    CC_ASSERT(isInited() && isValid() && hasFlag(_usage, BufferUsageBit::TRANSFER_SRC));
+    CC_ASSERT(offset % 4 == 0 && offset <= _size && _size - offset >= sizeof(uint32_t));
+    _actor->readUint32(offset, std::move(callback));
+}
+
 void BufferValidator::update(const void *buffer, uint32_t size) {
     CC_ASSERT(isInited());
 
@@ -138,7 +148,7 @@ void BufferValidator::update(const void *buffer, uint32_t size) {
     CC_ASSERT(size && size <= _size);
     CC_ASSERT(buffer);
 
-    if (hasFlag(_usage, BufferUsageBit::INDIRECT)) {
+    if (hasFlag(_usage, BufferUsageBit::INDIRECT) && !hasFlag(_flags, BufferFlagBit::GPU_INDEXED_INDIRECT)) {
         const auto *drawInfo = static_cast<const DrawInfo *>(buffer);
         const size_t drawInfoCount = size / sizeof(DrawInfo);
         const bool isIndexed = drawInfoCount > 0 && drawInfo->indexCount > 0;

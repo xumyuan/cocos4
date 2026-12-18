@@ -66,7 +66,7 @@ public:
     using Device::createTexture;
     using Device::createTextureBarrier;
 
-    void frameSync() override{};
+    void frameSync() override;
     void acquire(Swapchain *const *swapchains, uint32_t count) override;
     void present() override;
 
@@ -132,6 +132,9 @@ protected:
     void bindContext(bool bound) override;
 
     void initFormatFeature();
+
+    friend class GLES3Buffer;
+    ccstd::vector<std::function<bool(bool)>> _pendingReads;
 
     GLES3GPUContext *_gpuContext{nullptr};
     GLES3GPUStateCache *_gpuStateCache{nullptr};

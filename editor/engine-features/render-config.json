@@ -159,7 +159,7 @@
                 "custom-pipeline"
             ],
             "enginePlugin": false,
-            "envCondition": "$HTML5 || $COCOS_RUNTIME"
+            "envCondition": "$HTML5 || $COCOS_RUNTIME || $NATIVE"
         },
         "physics": {
             "label": "i18n:ENGINE.features.physics.label",

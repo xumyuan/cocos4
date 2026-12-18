@@ -108,6 +108,7 @@ public:
 };
 
 struct GLES3GPUBuffer {
+    bool gpuIndexedIndirect = false;
     BufferUsage usage = BufferUsage::NONE;
     MemoryUsage memUsage = MemoryUsage::NONE;
     uint32_t size = 0;

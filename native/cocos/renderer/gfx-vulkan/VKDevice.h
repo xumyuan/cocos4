@@ -144,6 +144,8 @@ protected:
     void initDeviceFeature();
     void initExtensionCapability();
 
+    friend class CCVKBuffer;
+    ccstd::vector<std::function<bool()>> _pendingReads;
     std::unique_ptr<CCVKGPUDevice> _gpuDevice;
     std::unique_ptr<CCVKGPUContext> _gpuContext;
 

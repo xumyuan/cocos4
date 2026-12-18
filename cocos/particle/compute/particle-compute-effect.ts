@@ -2,12 +2,15 @@
 
 import { cclegacy } from '../../core';
 import {
-    BufferInfo, BufferUsageBit, CommandBuffer, CommandBufferInfo, DescriptorSetInfo,
-    Device, DispatchInfo, MemoryUsageBit, PipelineBindPoint, PipelineState, PipelineStateInfo,
+    AccessFlagBit, BufferInfo, BufferUsageBit, DescriptorSetInfo, Device, DispatchInfo, GeneralBarrierInfo, MemoryUsageBit, PipelineState,
 } from '../../gfx';
-import type { Buffer, DescriptorSet, DescriptorSetLayout, Shader, ShaderInfo } from '../../gfx';
+import type { Buffer, CommandBuffer, DescriptorSet, DescriptorSetLayout } from '../../gfx';
+import { type ComputeContext, createComputeContext, submitComputeBatch } from '../../gfx/compute-utils';
 import type { MacroRecord } from '../../render-scene/core/pass-utils';
-import type { ProgramLibrary } from '../../rendering/custom/private';
+import type { ComputeProgram } from '../../rendering/custom/compute-program';
+import { PARTICLE_COMPUTE_WORKGROUP_SIZE } from '../particle-compute-support';
+
+export { PARTICLE_COMPUTE_WORKGROUP_SIZE };
 
 export const ComputeDrawOffset = {
     INDEX_COUNT: 0,
@@ -17,8 +20,7 @@ export const ComputeDrawOffset = {
     FIRST_INSTANCE: 4,
 } as const;
 
-// Match local_size_x and the ParticleState layout in the compute shaders.
-export const PARTICLE_COMPUTE_WORKGROUP_SIZE = 64;
+// Match the ParticleState layout in the compute shaders.
 export const ComputeStateOffset = { START_ROW: 15, WORDS: 36 } as const;
 export const ComputeStateFlag = { ROTATION_INITIALIZED: 1, SEPARATE_VELOCITY: 2 } as const;
 export const PARTICLE_COMPUTE_STATE_STRIDE = ComputeStateOffset.WORDS * Uint32Array.BYTES_PER_ELEMENT;
@@ -89,10 +91,16 @@ interface ParticlePass {
     readonly commands: readonly ComputeCommand[];
 }
 
+interface SubmitCallback {
+    readonly group: Buffer;
+    readonly start: () => void;
+    readonly fail?: (error: unknown) => void;
+}
+
 interface DeviceComputeBatch {
-    readonly cmd: CommandBuffer;
+    readonly context: ComputeContext;
     passes: ParticlePass[];
-    afterSubmit: Array<{ group: Buffer; start: () => void }>;
+    afterSubmit: SubmitCallback[];
 }
 
 const deviceBatches = new WeakMap<Device, DeviceComputeBatch>();
@@ -103,8 +111,15 @@ let inDirectorFrame = false;
 function getBatch (device: Device): DeviceComputeBatch {
     let batch = deviceBatches.get(device);
     if (!batch) {
+        const compute = AccessFlagBit.COMPUTE_SHADER_READ_OTHER | AccessFlagBit.COMPUTE_SHADER_WRITE;
+        const draw = AccessFlagBit.INDIRECT_BUFFER | AccessFlagBit.VERTEX_BUFFER;
+        const writes = AccessFlagBit.TRANSFER_WRITE | AccessFlagBit.COMPUTE_SHADER_WRITE;
         batch = {
-            cmd: device.createCommandBuffer(new CommandBufferInfo(device.queue)),
+            context: createComputeContext(
+                device,
+                new GeneralBarrierInfo(writes | draw, compute | AccessFlagBit.COMPUTE_SHADER_READ_UNIFORM_BUFFER),
+                new GeneralBarrierInfo(compute, draw | AccessFlagBit.TRANSFER_READ | AccessFlagBit.TRANSFER_WRITE),
+            ),
             passes: [],
             afterSubmit: [],
         };
@@ -136,49 +151,72 @@ function batchIndependentSteps (passes: ParticlePass[]): void {
 }
 
 export function flushParticleComputeCommands (device?: Device | null, group?: Buffer): void {
-    if (!device) {
-        Array.from(pendingDevices).forEach((active) => flushParticleComputeCommands(active));
-        return;
-    }
-    const batch = deviceBatches.get(device);
-    if (!batch) return;
+    let failure: { error: unknown } | undefined;
+    for (const active of device ? [device] : Array.from(pendingDevices)) {
+        const batch = deviceBatches.get(active);
+        if (!batch) {
+            continue;
+        }
 
-    const passes = group ? batch.passes.filter((pass) => pass.group === group) : batch.passes;
-    batch.passes = group ? batch.passes.filter((pass) => pass.group !== group) : [];
-    if (!group && passes.length > 1) {
-        batchIndependentSteps(passes);
-    }
+        // Detach both lists before recording. Reentrant work belongs to a subsequent submission.
+        const passes = group ? batch.passes.filter((pass) => pass.group === group) : batch.passes;
+        const callbacks = group ? batch.afterSubmit.filter((callback) => callback.group === group) : batch.afterSubmit;
+        batch.passes = group ? batch.passes.filter((pass) => pass.group !== group) : [];
+        batch.afterSubmit = group ? batch.afterSubmit.filter((callback) => callback.group !== group) : [];
+        if (!batch.passes.length && !batch.afterSubmit.length) {
+            pendingDevices.delete(active);
+        }
 
-    if (passes.length) {
-        const cmd = batch.cmd;
-        cmd.begin();
-        try {
-            let previous: ComputeCommand | undefined;
-            for (const pass of passes) {
-                for (const command of pass.commands) {
-                    if (previous?.pipeline !== command.pipeline) {
-                        cmd.bindPipelineState(command.pipeline);
-                    }
-                    if (previous?.slot !== command.slot || previous.set !== command.set) {
-                        cmd.bindDescriptorSet(command.slot, command.set);
-                    }
-                    cmd.dispatch(command.info);
-                    previous = command;
+        const result = passes.length
+            ? submitComputeBatch(active, batch.context, (cmd) => recordParticlePasses(cmd, batch.context, passes, !group))
+            : undefined;
+        failure ??= result;
+        for (const callback of callbacks) {
+            try {
+                if (result && !result.submitted) {
+                    callback.fail?.(result.error);
+                } else {
+                    callback.start();
                 }
+            } catch (error) {
+                failure ??= { error };
             }
-            cmd.submitComputePass();
-        } finally {
-            cmd.end();
         }
     }
 
-    const callbacks = batch.afterSubmit.filter((callback) => !group || callback.group === group);
-    batch.afterSubmit = batch.afterSubmit.filter((callback) => Boolean(group) && callback.group !== group);
-    for (const callback of callbacks) {
-        callback.start();
+    if (failure) {
+        throw failure.error;
     }
-    if (!batch.passes.length && !batch.afterSubmit.length) {
-        pendingDevices.delete(device);
+}
+
+function recordParticlePasses (cmd: CommandBuffer, context: ComputeContext, passes: ParticlePass[], sort: boolean): void {
+    if (sort && passes.length > 1) {
+        batchIndependentSteps(passes);
+    }
+
+    const { barriers } = context;
+    // Independent pools share the initial barrier. Synchronize a pool before a dependent dispatch.
+    const written = barriers && (passes.length > 1 || passes[0].commands.length > 1) ? new Set<Buffer>() : null;
+    let previous: ComputeCommand | undefined;
+    for (const pass of passes) {
+        for (const command of pass.commands) {
+            if (barriers && (!previous || written?.has(pass.group))) {
+                cmd.pipelineBarrier(barriers.before);
+                written?.clear();
+            }
+
+            context.bindPipeline(command.pipeline, previous?.pipeline);
+            if (previous?.slot !== command.slot || previous.set !== command.set) {
+                cmd.bindDescriptorSet(command.slot, command.set);
+            }
+            cmd.dispatch(command.info);
+            previous = command;
+            written?.add(pass.group);
+        }
+    }
+
+    if (barriers) {
+        cmd.pipelineBarrier(barriers.after);
     }
 }
 
@@ -210,14 +248,14 @@ export function prepareParticleComputeWrite (device: Device, group: Buffer, owne
     }
 }
 
-export function afterParticleComputeSubmit (device: Device, group: Buffer, start: () => void): void {
+export function afterParticleComputeSubmit (device: Device, group: Buffer, start: () => void, fail?: (error: unknown) => void): void {
     ensureFrameHooks();
-    if (!inDirectorFrame) {
+    const batch = deviceBatches.get(device);
+    if (!batch?.passes.some((pass) => pass.group === group)) {
         start();
         return;
     }
-    getBatch(device).afterSubmit.push({ group, start });
-    pendingDevices.add(device);
+    batch.afterSubmit.push({ group, start, fail });
 }
 
 export function readParticleComputeCount (device: Device, buffer: Buffer, offset: number, group: Buffer): Promise<ArrayBuffer> {
@@ -234,7 +272,7 @@ export function readParticleComputeCount (device: Device, buffer: Buffer, offset
             } catch (error) {
                 reject(error);
             }
-        });
+        }, reject);
     });
 }
 
@@ -271,6 +309,10 @@ export function migrateParticleBuffers (
         params.byteLength,
     ));
     let set: DescriptorSet | null = null;
+    const release = (): void => {
+        set?.destroy();
+        ubo.destroy();
+    };
     try {
         set = device.createDescriptorSet(new DescriptorSetInfo(layout.setLayout));
         ubo.update(params);
@@ -287,20 +329,10 @@ export function migrateParticleBuffers (
             info,
         }]);
     } catch (error) {
-        set?.destroy();
-        ubo.destroy();
+        release();
         throw error;
     }
-    const submittedSet = set;
-    afterParticleComputeSubmit(device, group, () => {
-        submittedSet.destroy();
-        ubo.destroy();
-    });
-}
-
-interface ParticleComputeProgram {
-    readonly pipeline: PipelineState;
-    readonly shaderInfo: ShaderInfo;
+    afterParticleComputeSubmit(device, group, release, release);
 }
 
 export interface ParticleComputeBindingLayout<Resource extends string> {
@@ -309,43 +341,30 @@ export interface ParticleComputeBindingLayout<Resource extends string> {
     readonly bindings: Record<Resource, number>;
 }
 
-const computePrograms = new WeakMap<Shader, ParticleComputeProgram>();
-
 export function getParticleComputeProgram (
     device: Device,
     family: string,
     kernel: string,
     defines: MacroRecord = {},
-): ParticleComputeProgram {
+): ComputeProgram {
     const rendering = cclegacy.rendering;
     if (!rendering?.enableEffectImport) {
         throw new Error('Compute particles require the custom render pipeline');
     }
-    const library = rendering.programLib as ProgramLibrary;
     const pass = `particle-compute-${family}`;
     const name = `particles/particle-compute|${family}-${kernel}`;
     const invalidID = rendering.INVALID_ID as number;
     const passID = rendering.getPassID(pass) as number;
     const phaseID = passID === invalidID ? invalidID : rendering.getPhaseID(passID, kernel) as number;
-    const variant = phaseID === invalidID ? null : library.getProgramVariant(device, phaseID, name, defines);
-    if (!variant) {
+    const program = rendering.getComputeProgram(device, phaseID, name, defines) as ComputeProgram | null;
+    if (!program) {
         throw new Error(`Compute particle program ${name} is not registered; reimport the particle compute effects`);
     }
-    const existing = computePrograms.get(variant.shader);
-    if (existing) return existing;
-
-    const shaderInfo = library.getShaderInfo(phaseID, name);
-    const info = new PipelineStateInfo();
-    info.shader = variant.shader;
-    info.pipelineLayout = library.getPipelineLayout(device, phaseID, name);
-    info.bindPoint = PipelineBindPoint.COMPUTE;
-    const program = { pipeline: device.createPipelineState(info), shaderInfo };
-    computePrograms.set(variant.shader, program);
     return program;
 }
 
 export function getParticleComputeBindingLayout<Resource extends string> (
-    { pipeline, shaderInfo }: ParticleComputeProgram,
+    { pipeline, shaderInfo, setLayouts }: ComputeProgram,
     names: readonly Resource[],
 ): ParticleComputeBindingLayout<Resource> {
     const resources = [...shaderInfo.blocks, ...shaderInfo.buffers];
@@ -359,7 +378,7 @@ export function getParticleComputeBindingLayout<Resource extends string> (
         setIndex = resource.set;
         bindings[name] = resource.binding;
     }
-    const setLayout = pipeline.pipelineLayout.setLayouts[setIndex];
+    const setLayout = setLayouts[setIndex];
     if (!setLayout) {
         throw new Error(`Missing Compute particle descriptor set in ${pipeline.shader.name}`);
     }

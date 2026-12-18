@@ -44,21 +44,25 @@ layout(std140) uniform FrameParams {
 };
 
 #pragma rate StateBuffer pass
+#pragma glBinding(2)
 layout(std430) buffer StateBuffer {
     ParticleState states[];
 };
 
 #pragma rate Control pass
+#pragma glBinding(3)
 layout(std430) buffer Control {
     uint control[];
 };
 
 #pragma rate BirthWords pass
+#pragma glBinding(4)
 layout(std430) readonly buffer BirthWords {
     uint birthWords[];
 };
 
 #pragma rate ModuleWords pass
+#pragma glBinding(5)
 layout(std430) readonly buffer ModuleWords {
     uint moduleWords[];
 };
@@ -74,11 +78,13 @@ uint ccParticleSlot(uint index) {
 
 CCProgram instance-output %{
 #pragma rate InstanceVertices pass
+#pragma glBinding(0)
 layout(std430) buffer InstanceVertices {
     uint vertices[];
 };
 
 #pragma rate IndirectArguments pass
+#pragma glBinding(1)
 layout(std430) buffer IndirectArguments {
     uint arguments[];
 };
@@ -131,7 +137,8 @@ void main() {
             last = control[previous + PARTICLE_SIM_CTRL_SLOT_ARC_LAST_TIME];
         }
 
-        for (uint j = 0u; j < PARTICLE_SIM_CTRL_HEADER_WORDS; ++j) {
+        // h is zero here. A dynamic SSBO index avoids C5025/C1068 on PVRVFrame 10.8.
+        for (uint j = h; j < PARTICLE_SIM_CTRL_HEADER_WORDS; ++j) {
             control[j] = 0u;
         }
 
@@ -343,11 +350,13 @@ layout(std140) uniform RenderParams {
 };
 
 #pragma rate SimulationState pass
+#pragma glBinding(2)
 layout(std430) readonly buffer SimulationState {
     ParticleState particles[];
 };
 
 #pragma rate SimulationCounters pass
+#pragma glBinding(3)
 layout(std430) readonly buffer SimulationCounters {
     uint counters[];
 };
@@ -402,21 +411,25 @@ layout(std140) uniform ResizeParams {
 };
 
 #pragma rate OldData pass
+#pragma glBinding(0)
 layout(std430) readonly buffer OldData {
     uint oldData[];
 };
 
 #pragma rate OldControl pass
+#pragma glBinding(1)
 layout(std430) readonly buffer OldControl {
     uint oldControl[];
 };
 
 #pragma rate NewData pass
+#pragma glBinding(2)
 layout(std430) buffer NewData {
     uint newData[];
 };
 
 #pragma rate NewControl pass
+#pragma glBinding(3)
 layout(std430) buffer NewControl {
     uint newControl[];
 };
@@ -450,7 +463,8 @@ void main() {
         newControl[dest + i] = oldControl[oldControl[PARTICLE_SIM_CTRL_GROUP_OFFSETS] + i];
     }
     if (i == 0u) {
-        for (uint j = 0u; j < PARTICLE_SIM_CTRL_HEADER_WORDS; ++j) {
+        // Keep the zero start dynamic for PVRVFrame, as in simulation-initialize.
+        for (uint j = i; j < PARTICLE_SIM_CTRL_HEADER_WORDS; ++j) {
             newControl[j] = oldControl[j];
         }
         newControl[PARTICLE_SIM_CTRL_GROUP_OFFSETS] = dest;

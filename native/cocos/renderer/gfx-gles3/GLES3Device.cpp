@@ -118,6 +118,7 @@ bool GLES3Device::doInit(const DeviceInfo & /*info*/) {
 
     if (_gpuConstantRegistry->glMinorVersion) {
         _features[toNumber(Feature::COMPUTE_SHADER)] = true;
+        _features[toNumber(Feature::GPU_INDEXED_INDIRECT)] = glDrawElementsIndirect && glDispatchCompute;
     }
 
     ccstd::string fbfLevelStr = "NONE";
@@ -264,7 +265,14 @@ bool GLES3Device::doInit(const DeviceInfo & /*info*/) {
     return true;
 }
 
+void GLES3Device::frameSync() {
+    _pendingReads.erase(std::remove_if(_pendingReads.begin(), _pendingReads.end(),
+                                       [](const auto &poll) { return poll(false); }), _pendingReads.end());
+}
+
 void GLES3Device::doDestroy() {
+    for (const auto &poll : _pendingReads) poll(true);
+    _pendingReads.clear();
     CC_SAFE_DELETE(_gpuFramebufferCacheMap)
     CC_SAFE_DELETE(_gpuConstantRegistry)
     CC_SAFE_DELETE(_gpuFramebufferHub)

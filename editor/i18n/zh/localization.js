@@ -913,7 +913,7 @@ module.exports = link(mixin({
         },
         'particle_compute': {
             label: "Compute 粒子",
-            description: "使用 WebGPU 计算着色器模拟 3D 粒子，需要启用 3D 粒子、WebGPU 和自定义渲染管线。",
+            description: "使用计算着色器模拟 3D 粒子，需要启用 3D 粒子和自定义渲染管线。支持 WebGPU、Vulkan、Metal 和 OpenGL ES 3.1 及以上版本。设备能力不足时回退到 CPU。",
         },
         gfx_webgpu: {
             label: "WebGPU",

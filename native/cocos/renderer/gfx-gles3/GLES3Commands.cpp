@@ -2516,7 +2516,13 @@ void cmdFuncGLES3Draw(GLES3Device *device, const DrawInfo &drawInfo) {
     GLenum glPrimitive = gfxStateCache.glPrimitive;
 
     if (gpuInputAssembler && gpuPipelineState) {
-        if (!gpuInputAssembler->gpuIndirectBuffer) {
+        if (gpuInputAssembler->gpuIndirectBuffer && gpuInputAssembler->gpuIndirectBuffer->gpuIndexedIndirect) {
+            const auto *args = gpuInputAssembler->gpuIndirectBuffer;
+            GL_CHECK(glBindBuffer(GL_DRAW_INDIRECT_BUFFER, args->glBuffer));
+            const auto *offset = reinterpret_cast<const void *>(static_cast<uintptr_t>(args->glOffset));
+            GL_CHECK(glDrawElementsIndirect(glPrimitive, gpuInputAssembler->glIndexType, offset));
+            GL_CHECK(glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0));
+        } else if (!gpuInputAssembler->gpuIndirectBuffer) {
             if (gpuInputAssembler->gpuIndexBuffer) {
                 if (drawInfo.indexCount > 0) {
                     uint8_t *offset = nullptr;
@@ -2612,7 +2618,7 @@ static void uploadBufferData(GLenum target, GLintptr offset, GLsizeiptr length, 
 
 void cmdFuncGLES3UpdateBuffer(GLES3Device *device, GLES3GPUBuffer *gpuBuffer, const void *buffer, uint32_t offset, uint32_t size) {
     GLES3ObjectCache &gfxStateCache = device->stateCache()->gfxStateCache;
-    if (hasFlag(gpuBuffer->usage, BufferUsageBit::INDIRECT)) {
+    if (hasFlag(gpuBuffer->usage, BufferUsageBit::INDIRECT) && !gpuBuffer->gpuIndexedIndirect) {
         memcpy(reinterpret_cast<uint8_t *>(gpuBuffer->indirects.data()) + offset, buffer, size);
     } else if (hasFlag(gpuBuffer->usage, BufferUsageBit::TRANSFER_SRC) && gpuBuffer->buffer != nullptr) {
         memcpy(gpuBuffer->buffer + offset, buffer, size);

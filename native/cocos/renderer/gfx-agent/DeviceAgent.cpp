@@ -453,6 +453,10 @@ void DeviceAgent::frameSync() {
         {
             actor->frameSync();
         });
+    // A frame without cameras has no present() to wake the device thread.
+    if (BufferAgent::hasPendingReads()) {
+        _mainMessageQueue->kick();
+    }
 }
 
 SampleCount DeviceAgent::getMaxSampleCount(Format format, TextureUsage usage, TextureFlags flags) const {

@@ -61,6 +61,42 @@ export type CommandBuffer = JsbCommandBuffer;
 export const Device: typeof JsbDevice = gfx.Device;
 export type Device = JsbDevice;
 
+interface NativeReadBuffer extends JsbBuffer {
+    isBufferView (): boolean;
+    readUint32 (offset: number, callback: (value: number | null) => void): void;
+}
+
+// The counter copy requires a storage buffer and a compute-capable device for synchronization.
+Device.prototype.readBuffer = function readBuffer (buffer: JsbBuffer, offset?: number, size?: number): Promise<ArrayBuffer> {
+    return new Promise((resolve, reject) => {
+        const source = buffer as NativeReadBuffer | null | undefined;
+        if (!source) {
+            throw new RangeError('Native readback requires a valid storage buffer with TRANSFER_SRC usage.');
+        }
+        if (typeof source.readUint32 !== 'function' || !this.hasFeature(defines.Feature.COMPUTE_SHADER)) {
+            throw new Error('Buffer readback is not supported by this native backend.');
+        }
+
+        const byteOffset = offset ?? 0;
+        const byteSize = size ?? (source.size - byteOffset);
+        const requiredUsage = defines.BufferUsageBit.STORAGE | defines.BufferUsageBit.TRANSFER_SRC;
+        if (byteSize !== 4 || !Number.isSafeInteger(byteOffset) || !Number.isSafeInteger(source.size)
+            || byteOffset < 0 || byteOffset > 0xFFFFFFFF || byteOffset % 4 !== 0 || byteOffset + byteSize > source.size
+            || (source.usage & requiredUsage) !== requiredUsage
+            || typeof source.isBufferView !== 'function' || source.isBufferView()) {
+            throw new RangeError('Native readback requires one aligned 4-byte word in a STORAGE | TRANSFER_SRC buffer, excluding views.');
+        }
+
+        source.readUint32(byteOffset, (value) => {
+            if (typeof value !== 'number') {
+                reject(new Error('Native buffer readback failed.'));
+            } else {
+                resolve(new Uint32Array([value]).buffer);
+            }
+        });
+    });
+};
+
 export const Swapchain: typeof JsbSwapchain = gfx.Swapchain;
 export type Swapchain = JsbSwapchain;
 

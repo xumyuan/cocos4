@@ -719,6 +719,7 @@ void CCVKDevice::present() {
                                  gpuFencePool()->data(), VK_TRUE, DEFAULT_TIMEOUT));
     }
 
+    frameSync();
     gpuFencePool()->reset();
     gpuRecycleBin()->clear();
     gpuStagingBufferPool()->reset();
@@ -729,6 +730,9 @@ void CCVKDevice::present() {
 }
 
 void CCVKDevice::frameSync() {
+    // Poll before recycling any fence or staging offset used by a readback.
+    _pendingReads.erase(std::remove_if(_pendingReads.begin(), _pendingReads.end(),
+                                       [](const auto &poll) { return poll(); }), _pendingReads.end());
 }
 
 CCVKGPUFencePool *CCVKDevice::gpuFencePool() { return _gpuFencePools[_gpuDevice->curBackBufferIndex].get(); }
@@ -746,6 +750,7 @@ void CCVKDevice::waitAllFences() {
     if (!fences.empty()) {
         VK_CHECK(vkWaitForFences(_gpuDevice->vkDevice, utils::toUint(fences.size()), fences.data(), VK_TRUE, DEFAULT_TIMEOUT));
 
+        frameSync();
         for (auto &fencePool : _gpuFencePools) {
             fencePool->reset();
         }
@@ -770,6 +775,7 @@ void CCVKDevice::initDeviceFeature() {
     _features[toNumber(Feature::MULTIPLE_RENDER_TARGETS)] = true;
     _features[toNumber(Feature::BLEND_MINMAX)] = true;
     _features[toNumber(Feature::COMPUTE_SHADER)] = true;
+    _features[toNumber(Feature::GPU_INDEXED_INDIRECT)] = true;
     _features[toNumber(Feature::INPUT_ATTACHMENT_BENEFIT)] = true;
     _features[toNumber(Feature::SUBPASS_COLOR_INPUT)] = true;
     _features[toNumber(Feature::SUBPASS_DEPTH_STENCIL_INPUT)] = true;

@@ -26,6 +26,7 @@
 
 #include "GFXObject.h"
 #include "base/RefCounted.h"
+#include <functional>
 
 namespace cc {
 namespace gfx {
@@ -50,6 +51,10 @@ public:
     void write(const uint8_t *value, uint32_t offset, uint32_t size) const;
 
     virtual void update(const void *buffer, uint32_t size) = 0;
+
+    // Snapshot a counter on the device queue. Completion may run on a device thread.
+    using CounterCallback = std::function<void(bool, uint32_t)>;
+    virtual void readUint32(uint32_t /*offset*/, CounterCallback callback) { callback(false, 0); }
 
     inline void update(const void *buffer) { update(buffer, _size); }
 

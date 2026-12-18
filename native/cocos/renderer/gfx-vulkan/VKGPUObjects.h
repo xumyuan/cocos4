@@ -227,6 +227,7 @@ struct CCVKGPUBuffer : public CCVKGPUDeviceObject {
     void *buffer = nullptr;
 
     bool isDrawIndirectByIndex = false;
+    bool gpuIndexedIndirect = false;
     ccstd::vector<VkDrawIndirectCommand> indirectCmds;
     ccstd::vector<VkDrawIndexedIndirectCommand> indexedIndirectCmds;
 

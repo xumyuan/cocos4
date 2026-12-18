@@ -36,6 +36,7 @@ public:
     ~BufferValidator() override;
 
     void update(const void *buffer, uint32_t size) override;
+    void readUint32(uint32_t offset, CounterCallback callback) override;
 
     void sanityCheck(const void *buffer, uint32_t size);
 

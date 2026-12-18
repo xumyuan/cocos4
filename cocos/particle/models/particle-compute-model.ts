@@ -1,11 +1,13 @@
 /* Copyright (c) 2026 Xiamen Yaji Software Co., Ltd. */
 
+import { JSB } from 'internal:constants';
 import { Mesh } from '../../3d/assets/mesh';
 import { Material, RenderingSubMesh } from '../../asset/assets';
 import {
-    Attribute, AttributeName, Buffer, BufferInfo, BufferUsageBit, DescriptorSet, DescriptorSetInfo,
+    Attribute, AttributeName, Buffer, BufferFlagBit, BufferInfo, BufferUsageBit, DescriptorSet, DescriptorSetInfo,
     Device, DispatchInfo, Format, FormatInfos, MemoryUsageBit, PipelineState, PrimitiveMode,
 } from '../../gfx';
+import { resetIndexedIndirectDraw } from '../../gfx/compute-utils';
 import ParticleBatchModel from './particle-batch-model';
 import {
     discardParticleRenderPrepare, flushParticleComputeCommands, getParticleComputeBindingLayout,
@@ -126,6 +128,12 @@ export default class ParticleComputeModel extends ParticleBatchModel {
 
     /** Keep the previous SubModel intact if rebuilding the new one fails mid-initialization. */
     public override initSubModel (idx: number, subMeshData: RenderingSubMesh, mat: Material): void {
+        if (JSB) {
+            // Native Model reinitializes its existing SubModel in place and owns its lifetime.
+            super.initSubModel(idx, subMeshData, mat);
+            return;
+        }
+
         const previous = this._subModels[idx] ?? null;
         if (previous) {
             this._subModels[idx] = null!;
@@ -262,7 +270,9 @@ export default class ParticleComputeModel extends ParticleBatchModel {
             flushParticleComputeCommands(this._device, this._simulationState);
         }
         discardParticleRenderPrepare(this._device, this);
-        this._indexedArguments?.update(new Uint32Array(5));
+        if (this._indexedArguments) {
+            resetIndexedIndirectDraw(this._indexedArguments);
+        }
         this._renderDirty = false;
     }
 
@@ -370,11 +380,11 @@ export default class ParticleComputeModel extends ParticleBatchModel {
 
         const allocated: Buffer[] = [];
         let nextSubMesh: RenderingSubMesh | null = null;
-        const create = (usage: BufferUsageBit, size: number, stride: number): Buffer => {
+        const create = (usage: BufferUsageBit, size: number, stride: number, flags = BufferFlagBit.NONE): Buffer => {
             if (usage & BufferUsageBit.STORAGE) {
                 validateParticleComputeBuffer(this._device, size, 'Compute particle model buffer');
             }
-            const buffer = this._device.createBuffer(new BufferInfo(usage | BufferUsageBit.TRANSFER_DST, MemoryUsageBit.DEVICE, size, stride));
+            const buffer = this._device.createBuffer(new BufferInfo(usage | BufferUsageBit.TRANSFER_DST, MemoryUsageBit.DEVICE, size, stride, flags));
             allocated.push(buffer);
             return buffer;
         };
@@ -388,8 +398,8 @@ export default class ParticleComputeModel extends ParticleBatchModel {
             staticBuffer.update(vertices);
             const indexBuffer = create(BufferUsageBit.INDEX, indices.byteLength, indexStride);
             indexBuffer.update(indices);
-            const argumentsBuffer = create(BufferUsageBit.STORAGE | BufferUsageBit.INDIRECT, 20, 20);
-            argumentsBuffer.update(new Uint32Array(5));
+            const argumentsBuffer = create(BufferUsageBit.STORAGE | BufferUsageBit.INDIRECT, 20, 20, BufferFlagBit.GPU_INDEXED_INDIRECT);
+            resetIndexedIndirectDraw(argumentsBuffer);
             nextSubMesh = new RenderingSubMesh(
                 [dynamicBuffer, staticBuffer],
                 attributes,
@@ -397,7 +407,6 @@ export default class ParticleComputeModel extends ParticleBatchModel {
                 indexBuffer,
                 argumentsBuffer,
             );
-            nextSubMesh.iaInfo.gpuIndexedIndirect = true;
             this.initSubModel(0, nextSubMesh, material);
             this._destroyPrepareResources();
             this._dynamicVertices = dynamicBuffer;

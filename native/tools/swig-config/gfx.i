@@ -77,6 +77,7 @@ namespace cc { namespace gfx {
 %ignore DescriptorSet::forceUpdate;
 
 %ignore BufferBarrier::BufferBarrier;
+%ignore Buffer::readUint32;
 
 %ignore CommandBuffer::execute;
 %ignore CommandBuffer::updateBuffer;

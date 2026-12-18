@@ -26,7 +26,7 @@ import { InputAssembler } from '../base/input-assembler';
 import { WebGPUBuffer } from './webgpu-buffer';
 import { WebGPUCmdFuncCreateInputAssember, WebGPUCmdFuncDestroyInputAssembler } from './webgpu-commands';
 import { IWebGPUGPUInputAssembler, IWebGPUGPUBuffer } from './webgpu-gpu-objects';
-import { InputAssemblerInfo } from '../base/define';
+import { BufferFlagBit, InputAssemblerInfo } from '../base/define';
 import { WebGPUDeviceManager } from './define';
 import { errorID } from '../../core';
 
@@ -40,7 +40,8 @@ export class WebGPUInputAssembler extends InputAssembler {
     private _gpuInputAssembler: IWebGPUGPUInputAssembler | null = null;
 
     public initialize (info: Readonly<InputAssemblerInfo>): void {
-        if (info.gpuIndexedIndirect && (!info.indirectBuffer || !info.indexBuffer)) {
+        const gpuIndexedIndirect = ((info.indirectBuffer?.flags ?? 0) & BufferFlagBit.GPU_INDEXED_INDIRECT) !== 0;
+        if (gpuIndexedIndirect && !info.indexBuffer) {
             throw new Error('GPU indexed indirect drawing requires index and indirect buffers.');
         }
         if (info.vertexBuffers.length === 0) {
@@ -67,7 +68,7 @@ export class WebGPUInputAssembler extends InputAssembler {
         this._drawInfo.firstInstance = 0;
 
         this._indirectBuffer = info.indirectBuffer || null;
-        this.gpuIndexedIndirect = info.gpuIndexedIndirect;
+        this.gpuIndexedIndirect = gpuIndexedIndirect;
         const vertBuffSize = info.vertexBuffers.length;
         const gpuVertexBuffers: IWebGPUGPUBuffer[] = new Array<IWebGPUGPUBuffer>(vertBuffSize);
         for (let i = 0; i < vertBuffSize; ++i) {

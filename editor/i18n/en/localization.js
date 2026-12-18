@@ -935,7 +935,7 @@ module.exports = link(mixin({
         },
         'particle_compute': {
             label: "Compute Particles",
-            description: "Simulate 3D particles with WebGPU compute shaders. Requires 3D particles, WebGPU, and the custom render pipeline.",
+            description: "Simulate 3D particles on WebGPU, Vulkan, Metal, or OpenGL ES 3.1 and later. Requires 3D particles and the custom render pipeline. Unsupported devices fall back to the CPU.",
         },
         gfx_webgpu: {
             label: "WebGPU",

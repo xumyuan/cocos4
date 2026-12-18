@@ -180,6 +180,7 @@ enum class Feature : uint32_t {
     RASTERIZATION_ORDER_NOCOHERENT,
 
     MULTI_SAMPLE_RESOLVE_DEPTH_STENCIL, // resolve depth stencil
+    GPU_INDEXED_INDIRECT,
     COUNT,
 };
 CC_ENUM_CONVERSION_OPERATOR(Feature);
@@ -434,6 +435,7 @@ CC_ENUM_BITWISE_OPERATORS(BufferUsageBit);
 enum class BufferFlagBit : uint32_t {
     NONE = 0,
     ENABLE_STAGING_WRITE = 0x01,
+    GPU_INDEXED_INDIRECT = 0x02,
 };
 using BufferFlags = BufferFlagBit;
 CC_ENUM_BITWISE_OPERATORS(BufferFlagBit);

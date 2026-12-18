@@ -23,14 +23,17 @@
 ****************************************************************************/
 
 #include "jsb_gfx_manual.h"
+#include "application/ApplicationManager.h"
 #include "bindings/auto/jsb_gfx_auto.h"
 #include "bindings/jswrapper/SeApi.h"
 #include "bindings/manual/jsb_conversions.h"
 #include "bindings/manual/jsb_global.h"
 #include "core/data/JSBNativeDataHolder.h"
+#include "engine/BaseEngine.h"
 
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 
 bool js_gfx_Device_copyBuffersToTexture(se::State &s) { // NOLINT(readability-identifier-naming)
     auto *cobj = static_cast<cc::gfx::Device *>(s.nativeThisObject());
@@ -355,6 +358,54 @@ static bool js_gfx_GFXBuffer_update(se::State &s) { // NOLINT(readability-identi
 }
 SE_BIND_FUNC(js_gfx_GFXBuffer_update)
 
+namespace {
+// The legacy JS adapter packs all INDIRECT updates as DrawInfo arrays. GPU-owned
+// indexed arguments use the native five-word layout and allow zero instances.
+bool jsResetIndexedIndirect(se::State &s) {
+    auto *buffer = static_cast<cc::gfx::Buffer *>(s.nativeThisObject());
+    uint32_t words[5]{};
+    SE_PRECONDITION2(buffer && hasFlag(buffer->getFlags(), cc::gfx::BufferFlagBit::GPU_INDEXED_INDIRECT) &&
+                     buffer->getSize() == sizeof(words) && s.args().size() == 1 &&
+                     sevalue_to_native(s.args()[0], &words[0], nullptr), false, "Invalid GPU indexed arguments");
+    buffer->update(words, sizeof(words));
+    return true;
+}
+SE_BIND_FUNC(jsResetIndexedIndirect)
+
+// Only the script thread owns JS values. Late GPU completions cannot enter a restarted VM.
+std::unordered_map<uint64_t, se::Value> counterCallbacks;
+uint64_t nextCounterCallback{0};
+
+bool jsReadUint32(se::State &s) {
+    auto *buffer = static_cast<cc::gfx::Buffer *>(s.nativeThisObject());
+    const auto &args = s.args();
+    uint32_t offset = 0;
+    SE_PRECONDITION2(buffer && args.size() == 2 && args[1].isObject() && args[1].toObject()->isFunction() &&
+                     sevalue_to_native(args[0], &offset, s.thisObject()), false, "Expected a buffer offset and callback");
+    SE_PRECONDITION2(hasFlag(buffer->getUsage(), cc::gfx::BufferUsageBit::TRANSFER_SRC) && !buffer->isBufferView() &&
+                     offset % 4 == 0 && offset <= buffer->getSize() && buffer->getSize() - offset >= sizeof(uint32_t),
+                     false, "Invalid counter readback");
+
+    const uint64_t id = ++nextCounterCallback;
+    counterCallbacks[id].setObject(args[1].toObject(), true);
+    std::weak_ptr<cc::Scheduler> scheduler = CC_CURRENT_ENGINE()->getScheduler();
+    buffer->readUint32(offset, [id, scheduler](bool success, uint32_t value) {
+        if (auto thread = scheduler.lock()) {
+            thread->performFunctionInCocosThread([id, success, value]() {
+                auto it = counterCallbacks.find(id);
+                if (it == counterCallbacks.end()) return;
+                se::AutoHandleScope scope;
+                se::Value callback = std::move(it->second);
+                counterCallbacks.erase(it);
+                callback.toObject()->call({success ? se::Value(value) : se::Value::Null}, nullptr);
+            });
+        }
+    });
+    return true;
+}
+SE_BIND_FUNC(jsReadUint32)
+} // namespace
+
 static bool js_gfx_CommandBuffer_execute(se::State &s) { // NOLINT(readability-identifier-naming)
     auto *cobj = static_cast<cc::gfx::CommandBuffer *>(s.nativeThisObject());
     SE_PRECONDITION2(cobj, false, "Invalid Native Object");
@@ -496,6 +547,9 @@ bool register_all_gfx_manual(se::Object *obj) {
     __jsb_cc_gfx_Device_proto->defineFunction("createTexture", _SE(js_gfx_Device_createTexture));
 
     __jsb_cc_gfx_Buffer_proto->defineFunction("update", _SE(js_gfx_GFXBuffer_update));
+    __jsb_cc_gfx_Buffer_proto->defineFunction("readUint32", _SE(jsReadUint32));
+    __jsb_cc_gfx_Buffer_proto->defineFunction("resetIndexedIndirect", _SE(jsResetIndexedIndirect));
+    se::ScriptEngine::getInstance()->addBeforeCleanupHook([]() { counterCallbacks.clear(); });
 
     __jsb_cc_gfx_CommandBuffer_proto->defineFunction("execute", _SE(js_gfx_CommandBuffer_execute));
     __jsb_cc_gfx_CommandBuffer_proto->defineFunction("updateBuffer", _SE(js_gfx_CommandBuffer_updateBuffer));

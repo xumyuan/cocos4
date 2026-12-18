@@ -40,6 +40,8 @@ public:
     ~BufferAgent() override;
 
     void update(const void *buffer, uint32_t size) override;
+    void readUint32(uint32_t offset, CounterCallback callback) override;
+    static bool hasPendingReads();
 
     static void getActorBuffer(const BufferAgent *buffer, MessageQueue *mq, uint32_t size, uint8_t **pActorBuffer, bool *pNeedFreeing);
 

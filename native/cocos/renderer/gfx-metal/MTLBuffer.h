@@ -46,6 +46,7 @@ public:
     CCMTLBuffer &operator=(CCMTLBuffer &&) = delete;
 
     void update(const void *buffer, uint32_t offset) override;
+    void readUint32(uint32_t offset, CounterCallback callback) override;
 
     void encodeBuffer(CCMTLCommandEncoder &encoder, uint32_t offset, uint32_t binding, ShaderStageFlags stages);
 

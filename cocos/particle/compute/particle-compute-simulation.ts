@@ -2,9 +2,10 @@
 
 import { nextPow2 } from '../../core';
 import {
-    API, Buffer, BufferInfo, BufferUsageBit, DescriptorSet,
+    Buffer, BufferInfo, BufferUsageBit, DescriptorSet,
     DescriptorSetInfo, Device, DispatchInfo, MemoryUsageBit, PipelineState,
 } from '../../gfx';
+import { resetIndexedIndirectDraw } from '../../gfx/compute-utils';
 import { ComputeBirthBatchOffset, MAX_BIRTH_BATCHES, PARTICLE_COMPUTE_BIRTH_FLOATS, ParticleComputeBirthBatch } from './particle-compute-birth';
 import {
     afterParticleComputeSubmit, createParticleComputeDispatch, flushParticleComputeCommands, getParticleComputeBindingLayout,
@@ -14,6 +15,7 @@ import {
 } from './particle-compute-effect';
 import type { Disposable, ParticleComputeBindingLayout } from './particle-compute-effect';
 import { ComputeModuleFlag, ComputeModuleOffset } from './particle-compute-modules';
+import { PARTICLE_COMPUTE_STORAGE_BINDINGS, supportsParticleCompute } from '../particle-compute-support';
 
 export const ComputeSimControlOffset = {
     // LAST_SLOT contains the word offset of the most recent simulation result.
@@ -46,7 +48,7 @@ const enum FrameParamWord {
 const SIMULATION_RESOURCES = [
     'FrameParams', 'StateBuffer', 'Control', 'BirthWords', 'ModuleWords', 'InstanceVertices', 'IndirectArguments',
 ] as const;
-const SIMULATION_STORAGE_BUFFER_BINDINGS = SIMULATION_RESOURCES.length - 1;
+
 interface SimulationShared extends ParticleComputeBindingLayout<typeof SIMULATION_RESOURCES[number]> {
     readonly initialize: PipelineState;
 }
@@ -89,7 +91,6 @@ export class ParticleComputeSimulation {
     private _lastSlot = ComputeSimControlOffset.SLOT_COUNT - 1;
     private _pendingPoolWrite = false;
     private _pendingMigrationTarget: Buffer | null = null;
-    private readonly _drawWords = new Uint32Array(5);
     private readonly _dummyVertices: Buffer;
     private readonly _dummyArguments: Buffer;
     private _outputVertices: Buffer;
@@ -116,9 +117,9 @@ export class ParticleComputeSimulation {
     public static validateBudget (device: Device, capacity: number): SimulationBudget {
         validateParticleComputeCapacity(capacity);
         const maxStorageBindings = device.capabilities?.maxShaderStorageBufferBindings ?? 0;
-        if (maxStorageBindings > 0 && maxStorageBindings < SIMULATION_STORAGE_BUFFER_BINDINGS) {
+        if (maxStorageBindings > 0 && maxStorageBindings < PARTICLE_COMPUTE_STORAGE_BINDINGS) {
             throw new RangeError(
-                `Particle simulation requires ${SIMULATION_STORAGE_BUFFER_BINDINGS} storage buffer bindings; `
+                `Particle simulation requires ${PARTICLE_COMPUTE_STORAGE_BINDINGS} storage buffer bindings; `
                 + `the enabled device maxShaderStorageBufferBindings is ${maxStorageBindings}`,
             );
         }
@@ -140,11 +141,10 @@ export class ParticleComputeSimulation {
         initialTime = 0,
         seed: number | undefined = undefined,
     ) {
-        if (_device.gfxAPI !== API.WEBGPU) {
-            throw new Error('Compute particles require WebGPU');
-        }
-
         const budget = ParticleComputeSimulation.validateBudget(_device, capacity);
+        if (!supportsParticleCompute(_device)) {
+            throw new Error('This device does not support compute particles');
+        }
         this._fullDispatch = budget.fullDispatch;
         const randomSalt = Math.floor(Math.random() * 0x100000000) >>> 0;
         const instanceMix = Math.imul(nextSimulationInstanceID++, 0x9e3779b1) >>> 0;
@@ -260,11 +260,12 @@ export class ParticleComputeSimulation {
 
             const target = next._state;
             this._pendingMigrationTarget = target;
-            afterParticleComputeSubmit(this._device, target, () => {
+            const detach = (): void => {
                 if (this._pendingMigrationTarget === target) {
                     this._pendingMigrationTarget = null;
                 }
-            });
+            };
+            afterParticleComputeSubmit(this._device, target, detach, detach);
 
             next._lastSlot = this._lastSlot;
             next._tick = this._tick;
@@ -327,8 +328,7 @@ export class ParticleComputeSimulation {
         const args = output?.drawArguments ?? this._dummyArguments;
         this._bindOutput(vertices, args);
         if (args !== this._dummyArguments) {
-            this._drawWords[0] = output?.indexCount ?? 0;
-            args.update(this._drawWords);
+            resetIndexedIndirectDraw(args, output?.indexCount);
         }
         const slot = (this._lastSlot + 1) % ComputeSimControlOffset.SLOT_COUNT;
         this._paramWords[FrameParamWord.STRIDE] = vertices === this._dummyVertices ? 0 : vertices.stride / 4;
@@ -407,14 +407,17 @@ export class ParticleComputeSimulation {
         if (this._destroyed) return;
 
         this._destroyed = true;
-        this._flushPendingMigration(true);
-        flushParticleComputeCommands(this._device, this._state);
-        this._stepPipelines.clear();
-        for (let i = this._owned.length - 1; i >= 0; --i) {
-            this._owned[i].destroy();
+        try {
+            this._flushPendingMigration(true);
+            flushParticleComputeCommands(this._device, this._state);
+        } finally {
+            this._stepPipelines.clear();
+            for (let i = this._owned.length - 1; i >= 0; --i) {
+                this._owned[i].destroy();
+            }
+            this._owned.length = 0;
+            this._lastModuleRef = null;
         }
-        this._owned.length = 0;
-        this._lastModuleRef = null;
     }
 
     private _bindOutput (vertices: Buffer, args: Buffer): void {
