@@ -34,6 +34,7 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 bool js_gfx_Device_copyBuffersToTexture(se::State &s) { // NOLINT(readability-identifier-naming)
     auto *cobj = static_cast<cc::gfx::Device *>(s.nativeThisObject());
@@ -373,37 +374,39 @@ bool jsResetIndexedIndirect(se::State &s) {
 SE_BIND_FUNC(jsResetIndexedIndirect)
 
 // Only the script thread owns JS values. Late GPU completions cannot enter a restarted VM.
-std::unordered_map<uint64_t, se::Value> counterCallbacks;
-uint64_t nextCounterCallback{0};
+std::unordered_map<uint64_t, se::Value> readBufferCallbacks;
+uint64_t nextReadBufferId{0};
 
-bool jsReadUint32(se::State &s) {
-    auto *buffer = static_cast<cc::gfx::Buffer *>(s.nativeThisObject());
+bool jsReadBuffer(se::State &s) {
+    auto *device = static_cast<cc::gfx::Device *>(s.nativeThisObject());
     const auto &args = s.args();
+    cc::gfx::Buffer *buffer = nullptr;
     uint32_t offset = 0;
-    SE_PRECONDITION2(buffer && args.size() == 2 && args[1].isObject() && args[1].toObject()->isFunction() &&
-                     sevalue_to_native(args[0], &offset, s.thisObject()), false, "Expected a buffer offset and callback");
-    SE_PRECONDITION2(hasFlag(buffer->getUsage(), cc::gfx::BufferUsageBit::TRANSFER_SRC) && !buffer->isBufferView() &&
-                     offset % 4 == 0 && offset <= buffer->getSize() && buffer->getSize() - offset >= sizeof(uint32_t),
-                     false, "Invalid counter readback");
+    uint32_t size = 0;
+    SE_PRECONDITION2(device && args.size() == 4 && args[3].isObject() && args[3].toObject()->isFunction() &&
+                         seval_to_native_ptr(args[0], &buffer) && buffer &&
+                         sevalue_to_native(args[1], &offset, s.thisObject()) && sevalue_to_native(args[2], &size, s.thisObject()),
+                     false, "Expected a buffer, byte offset, size and callback");
 
-    const uint64_t id = ++nextCounterCallback;
-    counterCallbacks[id].setObject(args[1].toObject(), true);
+    const uint64_t id = ++nextReadBufferId;
+    readBufferCallbacks[id].setObject(args[3].toObject(), true);
     std::weak_ptr<cc::Scheduler> scheduler = CC_CURRENT_ENGINE()->getScheduler();
-    buffer->readUint32(offset, [id, scheduler](bool success, uint32_t value) {
+    device->readBuffer(buffer, offset, size, [id, scheduler](bool success, ccstd::vector<uint8_t> data) {
         if (auto thread = scheduler.lock()) {
-            thread->performFunctionInCocosThread([id, success, value]() {
-                auto it = counterCallbacks.find(id);
-                if (it == counterCallbacks.end()) return;
+            thread->performFunctionInCocosThread([id, success, data = std::move(data)]() {
+                auto it = readBufferCallbacks.find(id);
+                if (it == readBufferCallbacks.end()) return;
                 se::AutoHandleScope scope;
                 se::Value callback = std::move(it->second);
-                counterCallbacks.erase(it);
-                callback.toObject()->call({success ? se::Value(value) : se::Value::Null}, nullptr);
+                readBufferCallbacks.erase(it);
+                se::HandleObject result(success ? se::Object::createArrayBufferObject(data.data(), data.size()) : nullptr);
+                callback.toObject()->call({result.isEmpty() ? se::Value::Null : se::Value(result)}, nullptr);
             });
         }
     });
     return true;
 }
-SE_BIND_FUNC(jsReadUint32)
+SE_BIND_FUNC(jsReadBuffer)
 } // namespace
 
 static bool js_gfx_CommandBuffer_execute(se::State &s) { // NOLINT(readability-identifier-naming)
@@ -541,15 +544,15 @@ SE_BIND_PROP_GET(js_gfx_get_deviceInstance)
 bool register_all_gfx_manual(se::Object *obj) {
     __jsb_cc_gfx_Device_proto->defineFunction("copyBuffersToTexture", _SE(js_gfx_Device_copyBuffersToTexture));
     __jsb_cc_gfx_Device_proto->defineFunction("copyTextureToBuffers", _SE(js_gfx_Device_copyTextureToBuffers));
+    __jsb_cc_gfx_Device_proto->defineFunction("readBuffer", _SE(jsReadBuffer));
+    se::ScriptEngine::getInstance()->addBeforeCleanupHook([]() { readBufferCallbacks.clear(); });
     __jsb_cc_gfx_Device_proto->defineFunction("copyTexImagesToTexture", _SE(js_gfx_Device_copyTexImagesToTexture));
 
     __jsb_cc_gfx_Device_proto->defineFunction("createBuffer", _SE(js_gfx_Device_createBuffer));
     __jsb_cc_gfx_Device_proto->defineFunction("createTexture", _SE(js_gfx_Device_createTexture));
 
     __jsb_cc_gfx_Buffer_proto->defineFunction("update", _SE(js_gfx_GFXBuffer_update));
-    __jsb_cc_gfx_Buffer_proto->defineFunction("readUint32", _SE(jsReadUint32));
     __jsb_cc_gfx_Buffer_proto->defineFunction("resetIndexedIndirect", _SE(jsResetIndexedIndirect));
-    se::ScriptEngine::getInstance()->addBeforeCleanupHook([]() { counterCallbacks.clear(); });
 
     __jsb_cc_gfx_CommandBuffer_proto->defineFunction("execute", _SE(js_gfx_CommandBuffer_execute));
     __jsb_cc_gfx_CommandBuffer_proto->defineFunction("updateBuffer", _SE(js_gfx_CommandBuffer_updateBuffer));

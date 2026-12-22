@@ -127,13 +127,13 @@ protected:
 
     void copyBuffersToTexture(const uint8_t *const *buffers, Texture *dst, const BufferTextureCopy *regions, uint32_t count) override;
     void copyTextureToBuffers(Texture *src, uint8_t *const *buffers, const BufferTextureCopy *region, uint32_t count) override;
+    void doReadBuffer(Buffer *src, uint32_t offset, uint32_t size, ReadBufferCallback callback) override;
     void getQueryPoolResults(QueryPool *queryPool) override;
 
     void bindContext(bool bound) override;
 
     void initFormatFeature();
 
-    friend class GLES3Buffer;
     ccstd::vector<std::function<bool(bool)>> _pendingReads;
 
     GLES3GPUContext *_gpuContext{nullptr};

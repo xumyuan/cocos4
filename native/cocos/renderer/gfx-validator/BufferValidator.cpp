@@ -134,12 +134,6 @@ void BufferValidator::doDestroy() {
     _actor->destroy();
 }
 
-void BufferValidator::readUint32(uint32_t offset, CounterCallback callback) {
-    CC_ASSERT(isInited() && isValid() && hasFlag(_usage, BufferUsageBit::TRANSFER_SRC));
-    CC_ASSERT(offset % 4 == 0 && offset <= _size && _size - offset >= sizeof(uint32_t));
-    _actor->readUint32(offset, std::move(callback));
-}
-
 void BufferValidator::update(const void *buffer, uint32_t size) {
     CC_ASSERT(isInited());
 

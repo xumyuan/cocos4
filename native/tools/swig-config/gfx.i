@@ -77,7 +77,6 @@ namespace cc { namespace gfx {
 %ignore DescriptorSet::forceUpdate;
 
 %ignore BufferBarrier::BufferBarrier;
-%ignore Buffer::readUint32;
 
 %ignore CommandBuffer::execute;
 %ignore CommandBuffer::updateBuffer;
@@ -85,6 +84,7 @@ namespace cc { namespace gfx {
 
 %ignore Device::copyBuffersToTexture;
 %ignore Device::copyTextureToBuffers;
+%ignore Device::readBuffer;
 %ignore Device::createBuffer;
 %ignore Device::createTexture;
 %ignore Device::getInstance;

@@ -5,7 +5,6 @@ import { Buffer } from './index';
 import type { CommandBuffer, Device, GeneralBarrier, GeneralBarrierInfo, PipelineState } from './index';
 
 interface NativeComputeBuffer extends Buffer {
-    readUint32 (offset: number, callback: (value: number | null) => void): void;
     resetIndexedIndirect (indexCount: number): void;
 }
 
@@ -20,7 +19,7 @@ export function supportsComputeIndirectCounter (device: Device, storageBindings:
     } else {
         if (api !== API.VULKAN && api !== API.METAL && api !== API.GLES3) return false;
         const proto = Buffer.prototype as Partial<NativeComputeBuffer>;
-        if (typeof proto.readUint32 !== 'function' || typeof proto.resetIndexedIndirect !== 'function') return false;
+        if (typeof device.readBuffer !== 'function' || typeof proto.resetIndexedIndirect !== 'function') return false;
         if (!caps || storage < storageBindings || !(caps.maxComputeWorkGroupInvocations >= workgroupSize)
             || !(caps.maxComputeWorkGroupSize?.x >= workgroupSize)) {
             return false;

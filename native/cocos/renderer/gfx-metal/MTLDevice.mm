@@ -24,6 +24,9 @@
 ****************************************************************************/
 
 #import "MTLDevice.h"
+#import <Metal/MTLBlitCommandEncoder.h>
+#include <algorithm>
+#import <thread>
 #import "MTLBuffer.h"
 #import "MTLCommandBuffer.h"
 #import "MTLConfig.h"
@@ -44,8 +47,6 @@
 #import "MTLTexture.h"
 #import "base/Log.h"
 #import "profiler/Profiler.h"
-#include <algorithm>
-#import <thread>
 
 namespace cc {
 namespace gfx {
@@ -345,6 +346,41 @@ void CCMTLDevice::copyBuffersToTexture(const uint8_t *const *buffers, Texture *t
 void CCMTLDevice::copyTextureToBuffers(Texture *src, uint8_t *const *buffers, const BufferTextureCopy *region, uint32_t count) {
     CC_PROFILE(CCMTLDeviceCopyTextureToBuffers);
     static_cast<CCMTLCommandBuffer *>(_cmdBuff)->copyTextureToBuffers(src, buffers, region, count);
+}
+
+void CCMTLDevice::doReadBuffer(Buffer *src, uint32_t offset, uint32_t size, ReadBufferCallback callback) {
+    auto *buffer = static_cast<CCMTLBuffer *>(src);
+    id<MTLBuffer> source = buffer->mtlBuffer();
+    const NSUInteger sourceOffset = static_cast<NSUInteger>(buffer->currentOffset()) + offset;
+    if (!source || sourceOffset > source.length || size > source.length - sourceOffset) {
+        callback(false, {});
+        return;
+    }
+
+    auto *queue = static_cast<CCMTLQueue *>(_queue);
+    id<MTLDevice> device = static_cast<id<MTLDevice>>(_mtlDevice);
+    id<MTLBuffer> staging = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cmd = [queue->gpuQueueObj()->mtlCommandQueue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    if (!staging || !blit) {
+        [blit endEncoding];
+        [staging release];
+        callback(false, {});
+        return;
+    }
+
+    [blit copyFromBuffer:source sourceOffset:sourceOffset toBuffer:staging destinationOffset:0 size:size];
+    [blit endEncoding];
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (completed.status != MTLCommandBufferStatusCompleted) {
+            callback(false, {});
+            return;
+        }
+        const auto *bytes = static_cast<const uint8_t *>(staging.contents);
+        callback(true, ccstd::vector<uint8_t>(bytes, bytes + size));
+    }];
+    [cmd commit];
+    [staging release];
 }
 
 void CCMTLDevice::getQueryPoolResults(QueryPool *queryPool) {

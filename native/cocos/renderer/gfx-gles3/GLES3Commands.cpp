@@ -790,6 +790,10 @@ void cmdFuncGLES3ResizeBuffer(GLES3Device *device, GLES3GPUBuffer *gpuBuffer) {
             GL_CHECK(glBindBuffer(GL_UNIFORM_BUFFER, 0));
             device->stateCache()->glUniformBuffer = 0;
         }
+    } else if (hasFlag(gpuBuffer->usage, BufferUsageBit::STORAGE)) {
+        GL_CHECK(glBindBuffer(GL_COPY_WRITE_BUFFER, gpuBuffer->glBuffer));
+        GL_CHECK(glBufferData(GL_COPY_WRITE_BUFFER, gpuBuffer->size, nullptr, glUsage));
+        GL_CHECK(glBindBuffer(GL_COPY_WRITE_BUFFER, 0));
     } else if (hasFlag(gpuBuffer->usage, BufferUsageBit::INDIRECT)) {
         gpuBuffer->indirects.resize(gpuBuffer->count);
         gpuBuffer->glTarget = GL_NONE;

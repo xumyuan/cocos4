@@ -38,7 +38,6 @@ public:
     ~GLES3Buffer() override;
 
     void update(const void *buffer, uint32_t size) override;
-    void readUint32(uint32_t offset, CounterCallback callback) override;
 
     inline GLES3GPUBuffer *gpuBuffer() const { return _gpuBuffer; }
 

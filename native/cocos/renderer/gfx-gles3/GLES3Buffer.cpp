@@ -70,7 +70,9 @@ void GLES3Buffer::doInit(const BufferViewInfo &info) {
     _gpuBuffer->glBuffer = buffer->_gpuBuffer->glBuffer;
     _gpuBuffer->gpuIndexedIndirect = buffer->_gpuBuffer->gpuIndexedIndirect;
     _gpuBuffer->glOffset = info.offset;
-    _gpuBuffer->buffer = buffer->_gpuBuffer->buffer;
+    if (info.offset <= buffer->getSize() && info.range <= buffer->getSize() - info.offset) {
+        _gpuBuffer->buffer = buffer->_gpuBuffer->buffer;
+    }
     _gpuBuffer->indirects = buffer->_gpuBuffer->indirects;
 }
 
@@ -101,41 +103,6 @@ void GLES3Buffer::doResize(uint32_t size, uint32_t count) {
 void GLES3Buffer::update(const void *buffer, uint32_t size) {
     CC_PROFILE(GLES3BufferUpdate);
     cmdFuncGLES3UpdateBuffer(GLES3Device::getInstance(), _gpuBuffer, buffer, 0U, size);
-}
-
-void GLES3Buffer::readUint32(uint32_t offset, CounterCallback callback) {
-    auto *device = GLES3Device::getInstance();
-    GLuint staging = 0;
-    GL_CHECK(glGenBuffers(1, &staging));
-    GL_CHECK(glBindBuffer(GL_COPY_WRITE_BUFFER, staging));
-    GL_CHECK(glBufferData(GL_COPY_WRITE_BUFFER, sizeof(uint32_t), nullptr, GL_STREAM_READ));
-    GL_CHECK(glBindBuffer(GL_COPY_READ_BUFFER, _gpuBuffer->glBuffer));
-    GL_CHECK(glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT));
-    GL_CHECK(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, offset, 0, sizeof(uint32_t)));
-    GL_CHECK(glBindBuffer(GL_COPY_READ_BUFFER, 0));
-    GL_CHECK(glBindBuffer(GL_COPY_WRITE_BUFFER, 0));
-    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    glFlush();
-
-    device->_pendingReads.emplace_back([staging, fence, callback = std::move(callback)](bool cancel) {
-        const auto status = cancel || !fence ? GL_WAIT_FAILED : glClientWaitSync(fence, 0, 0);
-        if (status == GL_TIMEOUT_EXPIRED) return false;
-        uint32_t value = 0;
-        bool success = false;
-        if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
-            glBindBuffer(GL_COPY_READ_BUFFER, staging);
-            const auto *bytes = glMapBufferRange(GL_COPY_READ_BUFFER, 0, sizeof(value), GL_MAP_READ_BIT);
-            if (bytes) {
-                memcpy(&value, bytes, sizeof(value));
-                success = glUnmapBuffer(GL_COPY_READ_BUFFER) == GL_TRUE;
-            }
-            glBindBuffer(GL_COPY_READ_BUFFER, 0);
-        }
-        if (fence) glDeleteSync(fence);
-        glDeleteBuffers(1, &staging);
-        callback(success, value);
-        return true;
-    });
 }
 
 } // namespace gfx

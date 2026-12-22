@@ -626,6 +626,70 @@ void GLES3Device::copyTextureToBuffers(Texture *srcTexture, uint8_t *const *buff
     cmdFuncGLES3CopyTextureToBuffers(this, static_cast<GLES3Texture *>(srcTexture)->gpuTextureView(), buffers, regions, count);
 }
 
+void GLES3Device::doReadBuffer(Buffer *src, uint32_t offset, uint32_t size, ReadBufferCallback callback) {
+    const auto *gpu = static_cast<GLES3Buffer *>(src)->gpuBuffer();
+    const uint64_t sourceOffset = static_cast<uint64_t>(gpu->glOffset) + offset;
+    // Copy CPU-backed buffers before returning to the device queue.
+    if (gpu->buffer) {
+        const auto *bytes = gpu->buffer + sourceOffset;
+        callback(true, ccstd::vector<uint8_t>(bytes, bytes + size));
+        return;
+    }
+    if (!gpu->glBuffer || sourceOffset + size > INTPTR_MAX) {
+        callback(false, {});
+        return;
+    }
+
+#if !CC_DEBUG
+    while (glGetError() != GL_NO_ERROR) {
+        // Discard errors from earlier commands before setting up this readback.
+    }
+#endif
+
+    GLuint staging = 0;
+    GL_CHECK(glGenBuffers(1, &staging));
+    GL_CHECK(glBindBuffer(GL_COPY_WRITE_BUFFER, staging));
+    GL_CHECK(glBufferData(GL_COPY_WRITE_BUFFER, size, nullptr, GL_STREAM_READ));
+    GL_CHECK(glBindBuffer(GL_COPY_READ_BUFFER, gpu->glBuffer));
+    if (_gpuConstantRegistry->glMinorVersion && hasFlag(gpu->usage, BufferUsageBit::STORAGE)) {
+        GL_CHECK(glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT));
+    }
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(sourceOffset), 0, size);
+    const GLenum error = glGetError();
+    GL_CHECK(glBindBuffer(GL_COPY_READ_BUFFER, 0));
+    GL_CHECK(glBindBuffer(GL_COPY_WRITE_BUFFER, 0));
+    if (error != GL_NO_ERROR) {
+        glDeleteBuffers(1, &staging);
+        callback(false, {});
+        return;
+    }
+    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+
+    _pendingReads.emplace_back([staging, fence, size, callback = std::move(callback)](bool cancel) {
+        const auto status = cancel || !fence ? GL_WAIT_FAILED : glClientWaitSync(fence, 0, 0);
+        if (status == GL_TIMEOUT_EXPIRED) return false;
+
+        ccstd::vector<uint8_t> result;
+        if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
+            glBindBuffer(GL_COPY_READ_BUFFER, staging);
+            const auto *bytes = static_cast<const uint8_t *>(glMapBufferRange(GL_COPY_READ_BUFFER, 0, size, GL_MAP_READ_BIT));
+            if (bytes) {
+                result.assign(bytes, bytes + size);
+                if (glUnmapBuffer(GL_COPY_READ_BUFFER) != GL_TRUE) {
+                    result.clear();
+                }
+            }
+            glBindBuffer(GL_COPY_READ_BUFFER, 0);
+        }
+        if (fence) glDeleteSync(fence);
+        glDeleteBuffers(1, &staging);
+        const bool success = !result.empty();
+        callback(success, std::move(result));
+        return true;
+    });
+}
+
 void GLES3Device::getQueryPoolResults(QueryPool *queryPool) {
     CC_PROFILE(GLES3DeviceGetQueryPoolResults);
     auto *cmdBuff = static_cast<GLES3CommandBuffer *>(getCommandBuffer());

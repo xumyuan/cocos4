@@ -24,7 +24,6 @@
 
 #include "base/memory/Memory.h"
 
-#include <atomic>
 #include <cstring>
 #include "BufferAgent.h"
 #include "DeviceAgent.h"
@@ -113,31 +112,6 @@ void BufferAgent::doDestroy() {
         {
             actor->destroy();
         });
-}
-
-namespace {
-std::atomic_uint pendingReads{0};
-}
-
-bool BufferAgent::hasPendingReads() {
-    return pendingReads.load(std::memory_order_relaxed) != 0;
-}
-
-void BufferAgent::readUint32(uint32_t offset, CounterCallback callback) {
-    auto *mq = DeviceAgent::getInstance()->getMessageQueue();
-    ++pendingReads;
-    ENQUEUE_MESSAGE_3(
-        mq, BufferReadCounter,
-        actor, getActor(),
-        offset, offset,
-        callback, std::move(callback),
-        {
-            actor->readUint32(offset, [done = std::move(callback)](bool success, uint32_t value) {
-                --pendingReads;
-                done(success, value);
-            });
-        });
-    mq->kick();
 }
 
 void BufferAgent::update(const void *buffer, uint32_t size) {

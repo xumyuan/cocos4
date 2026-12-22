@@ -29,7 +29,6 @@
 #include "MTLBuffer.h"
 #include "MTLCommandBuffer.h"
 #include "MTLDevice.h"
-#include "MTLQueue.h"
 #include "MTLRenderCommandEncoder.h"
 #include "MTLUtils.h"
 #include "MTLGPUObjects.h"
@@ -80,6 +79,8 @@ void CCMTLBuffer::doInit(const BufferInfo &info) {
         } else {
             _drawInfos.resize(_count);
         }
+    } else if (hasFlag(_usage, BufferUsageBit::TRANSFER_SRC)) {
+        createMTLBuffer(_size, _memUsage);
     }
     CCMTLDevice::getInstance()->getMemoryStatus().bufferSize += _size;
     CC_PROFILE_MEMORY_INC(Buffer, _size);
@@ -177,7 +178,8 @@ void CCMTLBuffer::doDestroy() {
 void CCMTLBuffer::doResize(uint32_t size, uint32_t count) {
     if (hasFlag(_usage, BufferUsageBit::VERTEX) ||
         hasFlag(_usage, BufferUsageBit::INDEX) ||
-        hasFlag(_usage, BufferUsageBit::UNIFORM)) {
+        hasFlag(_usage, BufferUsageBit::UNIFORM) ||
+        (hasFlag(_usage, BufferUsageBit::TRANSFER_SRC) && !hasFlag(_usage, BufferUsageBit::INDIRECT))) {
         createMTLBuffer(size, _memUsage);
     }
 
@@ -256,31 +258,6 @@ void CCMTLBuffer::update(const void *buffer, uint32_t size) {
     } else {
         updateMTLBuffer(buffer, 0, size);
     }
-}
-
-void CCMTLBuffer::readUint32(uint32_t offset, CounterCallback callback) {
-    auto *device = CCMTLDevice::getInstance();
-    auto *queue = static_cast<CCMTLQueue *>(device->getQueue());
-    id<MTLDevice> native = static_cast<id<MTLDevice>>(device->getMTLDevice());
-    id<MTLBuffer> staging = [native newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> cmd = [queue->gpuQueueObj()->mtlCommandQueue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-    if (!staging || !blit) {
-        [blit endEncoding];
-        [staging release];
-        callback(false, 0);
-        return;
-    }
-    [blit copyFromBuffer:mtlBuffer() sourceOffset:currentOffset() + offset toBuffer:staging destinationOffset:0 size:sizeof(uint32_t)];
-    [blit endEncoding];
-    [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        const bool success = completed.status == MTLCommandBufferStatusCompleted;
-        uint32_t value = 0;
-        if (success) memcpy(&value, staging.contents, sizeof(value));
-        callback(success, value);
-    }];
-    [cmd commit];
-    [staging release];
 }
 
 void CCMTLBuffer::updateMTLBuffer(const void *buffer, uint32_t /*offset*/, uint32_t size) {

@@ -26,7 +26,6 @@
 #include "VKCommandBuffer.h"
 #include "VKCommands.h"
 #include "VKDevice.h"
-#include "VKQueue.h"
 #include "profiler/Profiler.h"
 
 namespace cc {
@@ -92,41 +91,6 @@ void CCVKBuffer::doResize(uint32_t size, uint32_t count) {
 void CCVKBuffer::update(const void *buffer, uint32_t size) {
     CC_PROFILE(CCVKBufferUpdate);
     cmdFuncCCVKUpdateBuffer(CCVKDevice::getInstance(), _gpuBuffer, buffer, size, nullptr);
-}
-
-void CCVKBuffer::readUint32(uint32_t offset, CounterCallback callback) {
-    auto *device = CCVKDevice::getInstance();
-    auto *gpu = device->gpuDevice();
-    auto dst = device->gpuStagingBufferPool()->alloc(sizeof(uint32_t), sizeof(uint32_t));
-    const VkBufferCopy region{_gpuBufferView->getStartOffset(gpu->curBackBufferIndex) + offset, dst->offset, sizeof(uint32_t)};
-    device->gpuTransportHub()->checkIn([&](CCVKGPUCommandBuffer *cmd) {
-        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(cmd->vkCommandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
-        vkCmdCopyBuffer(cmd->vkCommandBuffer, _gpuBuffer->vkBuffer, dst->gpuBuffer->vkBuffer, 1, &region);
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd->vkCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &barrier, 0, nullptr, 0, nullptr);
-    });
-
-    // Submit the copy now, before another tick can overwrite the counter.
-    device->getQueue()->submit(nullptr, 0);
-    auto *pool = device->gpuFencePool();
-    const VkFence fence = pool->data()[pool->size() - 1];
-    device->_pendingReads.emplace_back([gpu, fence, dst, callback = std::move(callback)]() {
-        const auto status = vkGetFenceStatus(gpu->vkDevice, fence);
-        if (status == VK_NOT_READY) return false;
-        uint32_t value = 0;
-        const bool ready = status == VK_SUCCESS &&
-            vmaInvalidateAllocation(gpu->memoryAllocator, dst->gpuBuffer->vmaAllocation, dst->offset, sizeof(value)) == VK_SUCCESS;
-        if (ready) memcpy(&value, dst->mappedData(), sizeof(value));
-        callback(ready, value);
-        return true;
-    });
 }
 
 void CCVKGPUBuffer::shutdown() {

@@ -26,7 +26,6 @@
 
 #include "GFXObject.h"
 #include "base/RefCounted.h"
-#include <functional>
 
 namespace cc {
 namespace gfx {
@@ -52,10 +51,6 @@ public:
 
     virtual void update(const void *buffer, uint32_t size) = 0;
 
-    // Snapshot a counter on the device queue. Completion may run on a device thread.
-    using CounterCallback = std::function<void(bool, uint32_t)>;
-    virtual void readUint32(uint32_t /*offset*/, CounterCallback callback) { callback(false, 0); }
-
     inline void update(const void *buffer) { update(buffer, _size); }
 
     void update();
@@ -69,6 +64,8 @@ public:
     inline bool isBufferView() const { return _isBufferView; }
 
 protected:
+    friend class Device;
+
     virtual void doInit(const BufferInfo &info) = 0;
     virtual void doInit(const BufferViewInfo &info) = 0;
     virtual void doResize(uint32_t size, uint32_t count) = 0;

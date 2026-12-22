@@ -367,8 +367,9 @@ export abstract class Device {
     public abstract copyTextureToBuffers (texture: Readonly<Texture>, buffers: ArrayBufferView[], regions: Readonly<BufferTextureCopy[]>): void;
 
     /**
-     * Read a 4-byte aligned range asynchronously for diagnostics or lifecycle checks, independently of draw submission.
-     * Backends may restrict the supported range or buffer type. Unsupported requests reject the promise.
+     * Read an independent copy of a TRANSFER_SRC buffer or view asynchronously.
+     * The byte offset is relative to the buffer or view. Both offset and size must be multiples of 4.
+     * Omitting size reads to the end. Unsupported requests reject the promise.
      */
     public readBuffer (buffer: Buffer, offset = 0, size = buffer.size - offset): Promise<ArrayBuffer> {
         return Promise.reject(new Error('Asynchronous buffer readback is not supported by this backend.'));
