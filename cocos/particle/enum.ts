@@ -31,6 +31,14 @@ export enum ParticleSpace {
 }
 Enum(ParticleSpace);
 
+/** Simulation backends available to particle systems. */
+export enum ParticleSimulationBackend {
+    CPU = 0,
+    AnalyticGPU = 1,
+    ComputeGPU = 2,
+}
+Enum(ParticleSimulationBackend);
+
 /**
  * @en Particle emitter culling mode
  * @zh 粒子的剔除模式。

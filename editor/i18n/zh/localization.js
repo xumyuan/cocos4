@@ -491,6 +491,7 @@ module.exports = link(mixin({
         particleMaterial: '粒子使用的材质',
         trailMaterial: '拖尾使用的材质',
         useGPU: '是否启用GPU粒子',
+        computeBackendTip: 'Compute GPU 需启用 particle-compute 特性、自定义渲染管线和 CPU 粒子材质。支持的后端包括 WebGPU、Vulkan、Metal 和 OpenGL ES 3.1 及以上版本。在不支持的设备上，粒子会在编辑器场景和运行时使用 CPU 运行。',
     },
     UIRenderer: {
         srcBlendFactor: '原始混合因子',
@@ -949,6 +950,10 @@ module.exports = link(mixin({
         gfx_webgl2: {
             label: "WebGL 2.0",
             description: "包含对 WebGL 2.0 图形 API 的支持。<br>当 WebGL 2.0 在目标平台上不可用时会自动回退至 WebGL 1.0。",
+        },
+        particle_compute: {
+            label: "Compute 粒子",
+            description: "使用计算着色器模拟 3D 粒子，需要启用 3D 粒子和自定义渲染管线。支持 WebGPU、Vulkan、Metal 和 OpenGL ES 3.1 及以上版本。设备能力不足时回退到 CPU。",
         },
         gfx_webgpu: {
             label: "WebGPU",

@@ -502,6 +502,7 @@ module.exports = link(mixin({
         particleMaterial: 'Particle material',
         trailMaterial: 'Trail material of particle',
         useGPU: 'Enable GPU particle',
+        computeBackendTip: 'Compute GPU uses the particle-compute feature, the custom render pipeline and CPU particle materials. Supported backends include WebGPU, Vulkan, Metal and OpenGL ES 3.1 or later. On unsupported devices, particles run on the CPU in the editor Scene and at runtime.',
     },
     UIRenderer: {
         srcBlendFactor: 'Source blend factor',
@@ -971,6 +972,10 @@ module.exports = link(mixin({
         gfx_webgl2: {
             label: "WebGL 2.0",
             description: "Include support for WebGL 2.0 graphics API.<br> If WebGL 2.0 is not available on target platform, the one will fallback as WebGL 1.0.",
+        },
+        particle_compute: {
+            label: "Compute Particles",
+            description: "Simulate 3D particles on WebGPU, Vulkan, Metal, or OpenGL ES 3.1 and later. Requires 3D particles and the custom render pipeline. Unsupported devices fall back to the CPU.",
         },
         gfx_webgpu: {
             label: "WebGPU",

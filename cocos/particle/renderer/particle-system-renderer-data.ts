@@ -25,14 +25,44 @@
 import { ccclass, tooltip, displayOrder, type, serializable, disallowAnimation, visible } from 'cc.decorator';
 import { Mesh } from '../../3d';
 import { Material, Texture2D } from '../../asset/assets';
-import { ParticleAlignmentSpace, ParticleRenderMode } from '../enum';
+import { ParticleAlignmentSpace, ParticleRenderMode, ParticleSimulationBackend } from '../enum';
 import ParticleSystemRendererCPU from './particle-system-renderer-cpu';
 import ParticleSystemRendererGPU from './particle-system-renderer-gpu';
 import { director } from '../../game/director';
 import { Device, Format, FormatFeatureBit } from '../../gfx';
-import { errorID, warnID, cclegacy } from '../../core';
+import { supportsParticleCompute } from '../particle-compute-support';
+import { error, errorID, warnID, cclegacy } from '../../core';
 
 import type { ParticleSystem } from '../particle-system';
+import type { ParticleSystemRendererBase } from './particle-system-renderer-base';
+
+type ComputeRendererFactory = (info: ParticleSystemRenderer) => ParticleSystemRendererBase;
+
+// Older assets omit _simulationBackend or explicitly store the former Legacy value.
+const LEGACY_PARTICLE_BACKEND = 3;
+
+let computeRendererFactory: ComputeRendererFactory | null = null;
+
+/** The optional particle-compute feature registers itself independently of legacy particle builds. */
+export function registerParticleComputeRendererFactory (factory: ComputeRendererFactory): void {
+    computeRendererFactory = factory;
+}
+
+function resolveBackend (requested: ParticleSimulationBackend): ParticleSimulationBackend {
+    if (requested === ParticleSimulationBackend.AnalyticGPU) {
+        return isSupportGPUParticle() ? requested : ParticleSimulationBackend.CPU;
+    }
+
+    if (requested !== ParticleSimulationBackend.ComputeGPU || !supportsParticleCompute(director.root?.device)) {
+        return ParticleSimulationBackend.CPU;
+    }
+
+    if (!computeRendererFactory) {
+        error('ComputeGPU requires the particle-compute engine feature. Falling back to CPU.');
+        return ParticleSimulationBackend.CPU;
+    }
+    return ParticleSimulationBackend.ComputeGPU;
+}
 
 function isSupportGPUParticle (): boolean {
     const device: Device = director.root!.device;
@@ -239,22 +269,86 @@ export default class ParticleSystemRenderer {
     @serializable
     private _useGPU = false;
 
+    @serializable
+    private _simulationBackend: ParticleSimulationBackend | typeof LEGACY_PARTICLE_BACKEND = LEGACY_PARTICLE_BACKEND;
+
+    /** Requested backend. Reading a legacy asset leaves its serialized fields untouched. */
+    @type(ParticleSimulationBackend)
     @displayOrder(10)
-    @tooltip('i18n:particleSystemRenderer.useGPU')
-    public get useGPU (): boolean {
-        // A serialized GPU preference can fall back to CPU on this device.
-        // Keep the preference intact while culling and events follow the processor.
-        return this._useGPU && !(this._particleSystem?.processor instanceof ParticleSystemRendererCPU);
+    public get simulationBackend (): ParticleSimulationBackend {
+        if (this._simulationBackend !== LEGACY_PARTICLE_BACKEND) return this._simulationBackend;
+
+        return this._useGPU ? ParticleSimulationBackend.AnalyticGPU : ParticleSimulationBackend.CPU;
     }
 
-    public set useGPU (val) {
-        // A no-op or unsupported request must not clear a running CPU fallback.
-        if (this.useGPU === val || (val && !isSupportGPUParticle())) {
-            return;
+    public set simulationBackend (value: ParticleSimulationBackend) {
+        if (value !== ParticleSimulationBackend.CPU
+            && value !== ParticleSimulationBackend.AnalyticGPU
+            && value !== ParticleSimulationBackend.ComputeGPU) {
+            throw new RangeError('Unknown particle simulation backend');
         }
 
-        this._useGPU = val;
-        this._switchProcessor();
+        // Prefab overrides can run before the device and processor exist.
+        const processor = this._particleSystem?.processor;
+        const backend = (processor || this._processorInitStarted) ? resolveBackend(value) : null;
+
+        this._simulationBackend = value;
+        this._useGPU = value === ParticleSimulationBackend.AnalyticGPU;
+
+        if (backend === null || (processor && this.activeSimulationBackend === backend)) return;
+
+        this._switchProcessor(backend);
+    }
+
+    private _initProcessor (backend: ParticleSimulationBackend, syncMaterial: boolean): ParticleSystemRendererBase {
+        if (backend === ParticleSimulationBackend.ComputeGPU) {
+            let compute: ParticleSystemRendererBase | undefined;
+            try {
+                compute = computeRendererFactory!(this);
+                this._installProcessor(compute, syncMaterial);
+                return compute;
+            } catch (cause) {
+                compute?.onDestroy();
+                const reason = cause instanceof Error ? cause.message : String(cause);
+                error(`ComputeGPU initialization failed: ${reason}. Falling back to CPU.`);
+            }
+        }
+
+        const processor = backend === ParticleSimulationBackend.AnalyticGPU
+            ? new ParticleSystemRendererGPU(this)
+            : new ParticleSystemRendererCPU(this);
+        this._installProcessor(processor, syncMaterial);
+        return processor;
+    }
+
+    private _installProcessor (processor: ParticleSystemRendererBase, syncMaterial: boolean): void {
+        const ps = this._particleSystem;
+        // Material changes notify the current processor synchronously.
+        ps.processor = processor;
+        if (syncMaterial) {
+            this.particleMaterial = processor instanceof ParticleSystemRendererGPU ? this.gpuMaterial : this.cpuMaterial;
+        }
+
+        processor.updateAlignSpace(this.alignSpace);
+        processor.onInit(ps);
+    }
+
+    /** Actual processor, including compatibility fallbacks. */
+    public get activeSimulationBackend (): ParticleSimulationBackend {
+        const processor = this._particleSystem?.processor;
+        if (processor?.supportsBatchEmission) return ParticleSimulationBackend.ComputeGPU;
+        return processor instanceof ParticleSystemRendererGPU ? ParticleSimulationBackend.AnalyticGPU : ParticleSimulationBackend.CPU;
+    }
+
+    /** @deprecated Use simulationBackend to select a backend. This flag only represents AnalyticGPU. */
+    @visible(false)
+    public get useGPU (): boolean {
+        const backend = this._particleSystem?.processor ? this.activeSimulationBackend : this.simulationBackend;
+        return backend === ParticleSimulationBackend.AnalyticGPU;
+    }
+
+    public set useGPU (val: boolean) {
+        this.simulationBackend = val ? ParticleSimulationBackend.AnalyticGPU : ParticleSimulationBackend.CPU;
     }
 
     /**
@@ -277,8 +371,10 @@ export default class ParticleSystemRenderer {
     private _alignSpace = ParticleAlignmentSpace.View;
 
     public static AlignmentSpace = ParticleAlignmentSpace;
+    public static SimulationBackend = ParticleSimulationBackend;
 
     private _particleSystem: ParticleSystem = null!;
+    private _processorInitStarted = false;
 
     create (ps: ParticleSystem): void {
         // if particle system is null we run the old routine
@@ -292,15 +388,16 @@ export default class ParticleSystemRenderer {
 
     onInit (ps: ParticleSystem): void {
         this.create(ps);
-        const useGPU = this._useGPU && isSupportGPUParticle();
-        if (!this._particleSystem.processor) {
-            this._particleSystem.processor = useGPU ? new ParticleSystemRendererGPU(this) : new ParticleSystemRendererCPU(this);
-            this._particleSystem.processor.updateAlignSpace(this.alignSpace);
-            this._particleSystem.processor.onInit(ps);
-        } else {
+        // Allow backend changes to retry even if resolving or creating the first processor fails.
+        this._processorInitStarted = true;
+
+        if (ps.processor) {
             errorID(6034);
+            return;
         }
-        if (!useGPU) {
+
+        const processor = this._initProcessor(resolveBackend(this.simulationBackend), false);
+        if (!(processor instanceof ParticleSystemRendererGPU)) {
             if (this.particleMaterial && this.particleMaterial.effectName.indexOf('particle-gpu') !== -1) {
                 this.particleMaterial = null;
                 warnID(6035);
@@ -311,20 +408,32 @@ export default class ParticleSystemRenderer {
         }
     }
 
-    private _switchProcessor (): void {
-        if (!this._particleSystem) {
-            return;
+    private _switchProcessor (backend: ParticleSimulationBackend): void {
+        const previous = this._particleSystem.processor;
+        if (previous) {
+            this._particleSystem._trailModule?.destroy();
+            previous.detachFromScene();
+            // Compute clear() can allocate a smaller pool that would be destroyed immediately.
+            if (this.activeSimulationBackend !== ParticleSimulationBackend.ComputeGPU) {
+                previous.clear();
+            }
+            previous.onDestroy();
         }
-        if (this._particleSystem.processor) {
-            this._particleSystem.processor.detachFromScene();
-            this._particleSystem.processor.clear();
-            this._particleSystem.processor = null!;
+
+        this._particleSystem._shapeModule?.onInit(this._particleSystem);
+        const processor = this._initProcessor(backend, true);
+
+        if (processor instanceof ParticleSystemRendererCPU && this._particleSystem._trailModule?.enable) {
+            this._particleSystem._trailModule.onInit(this._particleSystem);
+            this._particleSystem._trailModule.updateMaterial();
         }
-        this.particleMaterial = this._useGPU ? this.gpuMaterial : this.cpuMaterial;
-        this._particleSystem.processor = this._useGPU ? new ParticleSystemRendererGPU(this) : new ParticleSystemRendererCPU(this);
-        this._particleSystem.processor.updateAlignSpace(this.alignSpace);
-        this._particleSystem.processor.onInit(this._particleSystem);
-        this._particleSystem.processor.onEnable();
         this._particleSystem._onProcessorChanged();
+
+        if (this._particleSystem.enabledInHierarchy) {
+            this._particleSystem.processor.onEnable();
+        } else {
+            // Trail initialization attaches its model even when the component is disabled.
+            this._particleSystem._trailModule?.onDisable();
+        }
     }
 }

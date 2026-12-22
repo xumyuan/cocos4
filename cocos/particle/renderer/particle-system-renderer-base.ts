@@ -36,6 +36,15 @@ import type { Root } from '../../root';
 const particleWorldMatrix = new Mat4();
 const particleTransformParams = new Vec4();
 
+export interface ParticleCountInfo {
+    readonly value: number;
+    readonly valid: boolean;
+    readonly stale: boolean;
+    /** Existing public snapshot key for the simulation tick. */
+    readonly tickId: number;
+    readonly epoch: number;
+}
+
 export abstract class ParticleSystemRendererBase {
     protected _particleSystem: ParticleSystem | null = null;
     /**
@@ -125,6 +134,12 @@ export abstract class ParticleSystemRendererBase {
         return this._model;
     }
 
+    public onCapacityChanged (capacity: number): void {
+        if (this._model) {
+            this._model.setCapacity(capacity);
+        }
+    }
+
     protected _initModel (): void {
         if (!this._model && this._particleSystem) {
             this._model = cclegacy.director.root.createModel(ParticleBatchModel);
@@ -157,6 +172,21 @@ export abstract class ParticleSystemRendererBase {
         for (const target of trailMaterial?.passes || []) updatePass(target);
     }
     public getDefaultTrailMaterial (): Material | null { return null; }
+
+    /** GPU backends consume a whole emit call rather than CPU Particle objects. */
+    public get supportsBatchEmission (): boolean { return false; }
+
+    public emitBatch (_count: number, _dt: number): boolean { return false; }
+
+    /** Conservative activity, separate from potentially delayed GPU statistics. */
+    public hasAliveParticles (): boolean { return this.getParticleCount() > 0; }
+
+    public getParticleCountAsync (): Promise<number> { return Promise.resolve(this.getParticleCount()); }
+
+    public getParticleCountInfo (): ParticleCountInfo {
+        return { value: this.getParticleCount(), valid: true, stale: false, tickId: -1, epoch: 0 };
+    }
+
     public abstract getParticleCount (): number;
     public abstract getFreeParticle (): Particle | null;
     public abstract onMaterialModified (index: number, material: Material): void;

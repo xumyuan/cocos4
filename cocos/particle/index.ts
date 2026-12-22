@@ -45,5 +45,6 @@ export { SubEmitter, SubEmitterEvent } from './sub-emitter';
 export { ParticleCollisionModule } from './animator/particle-collision';
 export { ForceFieldModule, ForceFieldShape } from './animator/force-field';
 export * from './deprecated';
+export { ParticleSimulationBackend } from './enum';
 
 cclegacy.ParticleUtils = ParticleUtils;

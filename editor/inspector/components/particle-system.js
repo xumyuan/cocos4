@@ -33,7 +33,7 @@ exports.template = /* html*/`
         <ui-prop type="dump" key="rateOverTime"></ui-prop>
         <ui-prop type="dump" key="rateOverDistance"></ui-prop>
         <ui-prop type="dump" key="bursts"></ui-prop>
-        <ui-prop type="dump" key="subEmitters" showflag="!renderer.value.useGPU"></ui-prop>
+        <ui-prop type="dump" key="subEmitters" class="cpu-only"></ui-prop>
         <!-- Render other data that has not taken over -->
         <div id="customProps"></div>
 
@@ -104,7 +104,7 @@ exports.template = /* html*/`
             <ui-prop type="dump" key="shapeModule.value.randomPositionAmount"></ui-prop>
         </ui-section>
         <ui-section key="velocityOvertimeModule" autoflag="true" cache-expand="particle-system-velocityOvertimeModule"></ui-section>
-        <ui-section key="forceFieldModule" showflag="!renderer.value.useGPU" autoExpand cache-expand="particle-system-forceFieldModule">
+        <ui-section key="forceFieldModule" class="cpu-only" autoExpand cache-expand="particle-system-forceFieldModule">
             <ui-prop slot="header" no-label class="header" type="dump" key="forceFieldModule.value.enable"
                 labelflag="forceFieldModule" empty="true">
                 <ui-checkbox></ui-checkbox><ui-label></ui-label>
@@ -171,7 +171,7 @@ exports.template = /* html*/`
             cache-expand="particle-system-colorOverLifetimeModule"></ui-section>
         <ui-section key="textureAnimationModule" autoflag="true"
             cache-expand="particle-system-textureAnimationModule"></ui-section>
-        <ui-section type="dump" showflag="!renderer.value.useGPU" key="limitVelocityOvertimeModule"
+        <ui-section id="limit-module" type="dump" key="limitVelocityOvertimeModule"
             cache-expand="particle-system-limitVelocityOvertimeModule">
             <ui-prop slot="header" no-label class="header" type="dump" key="limitVelocityOvertimeModule.value.enable"
                 labelflag="limitVelocityOvertimeModule" empty="true">
@@ -188,7 +188,7 @@ exports.template = /* html*/`
             <ui-prop type="dump" key="limitVelocityOvertimeModule.value.multiplyDragByParticleSize" displayName="Multiply by Size"></ui-prop>
             <ui-prop type="dump" key="limitVelocityOvertimeModule.value.multiplyDragByParticleVelocity" displayName="Multiply by Velocity"></ui-prop>
         </ui-section>
-        <ui-section empty="true" showflag="!renderer.value.useGPU" key="trailModule"
+        <ui-section id="trail-module" empty="true" key="trailModule"
             cache-expand="particle-system-trailModule">
             <ui-prop slot="header" no-label class="header" type="dump" key="trailModule.value.enable" labelflag="trailModule"
                 empty="true">
@@ -210,6 +210,8 @@ exports.template = /* html*/`
                 <ui-label name style="white-space: nowrap;" value="Renderer"></ui-label>
                 <ui-label type style="white-space: nowrap;opacity: 0.55;margin-left: 4px;flex:auto;font-weight:normal;" value=": cc.ParticleSystemRenderer"></ui-label>
             </div>
+            <ui-prop id="simulation-backend" type="dump" key="renderer.value.simulationBackend" displayName="Simulation Backend"></ui-prop>
+            <ui-label id="compute-backend-tip" value="i18n:ENGINE.particleSystemRenderer.computeBackendTip"></ui-label>
             <ui-prop type="dump" key="renderer.value.renderMode"></ui-prop>
             <ui-prop type="dump" key="renderer.value.velocityScale"></ui-prop>
             <ui-prop type="dump" key="renderer.value.lengthScale"></ui-prop>
@@ -217,7 +219,6 @@ exports.template = /* html*/`
             <ui-prop class="cpu-material" type="dump" key="renderer.value.cpuMaterial"></ui-prop>
             <ui-prop class="trail-material" type="dump" key="renderer.value.trailMaterial"></ui-prop>
             <ui-prop class="gpu-material" type="dump" key="renderer.value.gpuMaterial"></ui-prop>
-            <ui-prop id="use-gpu" type="dump" key="renderer.value.useGPU"></ui-prop>
             <ui-prop type="dump" key="renderer.value.alignSpace"></ui-prop>
         </ui-section>
     </div>
@@ -239,6 +240,44 @@ const excludeList = [
 ];
 
 exports.methods = {
+    getBackendState() {
+        const backend = this.dump?.value?.renderer?.value?.simulationBackend;
+        const enumValue = (name, fallback) => backend?.enumList?.find(entry => entry.name === name)?.value ?? fallback;
+        const cpu = enumValue('CPU', 0);
+        const analytic = enumValue('AnalyticGPU', 1);
+        const compute = enumValue('ComputeGPU', 2);
+        const values = backend?.values?.length ? backend.values : [backend?.value ?? cpu];
+
+        return {
+            cpu: values.every(value => value === cpu),
+            analytic: values.every(value => value === analytic),
+            compute: values.includes(compute),
+            mixed: values.some(value => value !== values[0]),
+            supportsLimitModule: values.every(value => value === cpu || value === compute),
+        };
+    },
+
+    applyBackendState() {
+        const state = this.getBackendState();
+        this.$.computeBackendTip.style.display = state.compute ? '' : 'none';
+        this.$.limitModule.style.display = state.supportsLimitModule ? '' : 'none';
+        this.$.trailModule.style.display = state.cpu ? '' : 'none';
+        for (const element of this.$this.shadowRoot.querySelectorAll('.cpu-only')) {
+            element.style.display = state.cpu ? '' : 'none';
+        }
+        for (const [element, disabled] of [
+            [this.$.cpuMaterial, state.analytic || state.mixed],
+            [this.$.trailMaterial, !state.cpu],
+            [this.$.gpuMaterial, !state.analytic || state.mixed],
+        ]) {
+            if (disabled) {
+                element.setAttribute('state-disabled', '');
+            } else {
+                element.removeAttribute('state-disabled');
+            }
+        }
+    },
+
     getObjectByKey(target, key) {
         let params = [];
         if (typeof key === 'string') {
@@ -248,7 +287,7 @@ exports.methods = {
         }
         if (params.length > 0) {
             const value = params.shift();
-            return this.getObjectByKey(target[value], params);
+            return this.getObjectByKey(target?.[value], params);
         } else {
             return target;
         }
@@ -541,7 +580,9 @@ const uiElements = {
                 }
                 const key = element.getAttribute('key');
                 const isEmpty = element.getAttribute('empty');
-                let isShow = !key || this.getObjectByKey(this.dump.value, key).visible;
+                const propertyDump = this.getObjectByKey(this.dump.value, key);
+                if (key && !propertyDump) { element.style.display = 'none'; return; }
+                let isShow = !key || propertyDump.visible;
                 const isHeader = element.getAttribute('slot') === 'header';
                 const displayName = element.getAttribute('displayName');
                 const dump = this.getObjectByKey(this.dump.value, key);
@@ -690,25 +731,13 @@ const uiElements = {
             context.putImageData(imageData, 0, 0);
         },
     },
-    useGPU: {
-        changeState(useGPU) {
-            if (useGPU) {
-                this.$.cpuMaterial.setAttribute('state-disabled', '');
-                this.$.trailMaterial.setAttribute('state-disabled', '');
-                this.$.gpuMaterial.removeAttribute('state-disabled');
-            } else {
-                this.$.cpuMaterial.removeAttribute('state-disabled');
-                this.$.trailMaterial.removeAttribute('state-disabled');
-                this.$.gpuMaterial.setAttribute('state-disabled', '');
-            }
-        },
+    simulationBackend: {
         ready() {
-            this.$.useGPU.addEventListener('change', (event) => {
-                uiElements.useGPU.changeState(event.target.value);
-            });
+            this.$.simulationBackend.addEventListener('change-dump', () => this.applyBackendState());
         },
+
         update() {
-            uiElements.useGPU.changeState.call(this, this.dump.value.renderer.value.useGPU.value);
+            this.applyBackendState();
         },
     },
 };
@@ -718,7 +747,10 @@ exports.$ = {
     showBounds: '#showBounds',
     resetBounds: '#resetBounds',
     noisePreview: '#noisePreview',
-    useGPU: '#use-gpu',
+    simulationBackend: '#simulation-backend',
+    computeBackendTip: '#compute-backend-tip',
+    limitModule: '#limit-module',
+    trailModule: '#trail-module',
     cpuMaterial: '.cpu-material',
     gpuMaterial: '.gpu-material',
     trailMaterial: '.trail-material',
@@ -741,6 +773,12 @@ exports.update = function(dump) {
     }
 };
 exports.style = /* css */`
+    #compute-backend-tip {
+        display: block;
+        white-space: normal;
+        opacity: 0.75;
+        margin: 4px 0 8px;
+    }
     .particle-system-component > .content > .indent {
         margin-left: calc(var(--ui-prop-margin-left) + 8px);
     }

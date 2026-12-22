@@ -19,6 +19,13 @@
         "gfx-empty": {
             "modules": ["gfx-empty"]
         },
+        "particle-compute": {
+            "modules": ["particle-compute"],
+            "dependentModules": ["custom-pipeline"],
+            "dependentAssets": [
+                "548e024f-f9b1-47f2-a98b-4e33396e0170"
+            ]
+        },
         "gfx-webgpu": {
             "modules": [
                 "gfx-webgpu"
