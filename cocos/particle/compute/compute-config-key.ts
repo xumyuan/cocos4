@@ -281,6 +281,9 @@ export class ParticleComputeModuleConfigTracker extends ConfigSnapshot {
             this.value(limit.space);
             this.value(limit.separateAxes);
             this.value(limit.dampen);
+            this.scalar(limit.drag);
+            this.value(limit.multiplyDragByParticleSize);
+            this.value(limit.multiplyDragByParticleVelocity);
             if (limit.separateAxes) {
                 this.scalar(limit.limitX);
                 this.scalar(limit.limitY);

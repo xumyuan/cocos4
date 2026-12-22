@@ -94,7 +94,7 @@ export function compileParticleComputeBirth (ps: ParticleSystem, count: number, 
         Quat.toArray(data, Quat.IDENTITY, offsets.SHAPE_ROTATION);
     }
 
-    Mat4.toArray(data, world ? ps.node.getWorldMatrix(_worldMatrix) : Mat4.IDENTITY, offsets.WORLD_MATRIX);
+    Mat4.toArray(data, world ? ps.getParticleWorldMatrix(_worldMatrix) : Mat4.IDENTITY, offsets.WORLD_MATRIX);
     Quat.toArray(data, world ? ps.node.getWorldRotation(_rotation) : Quat.IDENTITY, offsets.WORLD_ROTATION);
 
     return { count, data };

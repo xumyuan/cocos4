@@ -133,7 +133,7 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, float
 
     if (shaped && birthRead(birthBase, PARTICLE_BIRTH_ALIGN_TO_DIRECTION) > 0.5 && dot(dir, dir) > 0.0) {
         vec3 e = quatToEuler(normalize(quatMultiply(birthAlign(dir), quaternionFromEuler(p.rotation.xyz))));
-        p.rotation = vec4(e, 0.0);
+        p.rotation.xyz = e;
     }
 
     return p;

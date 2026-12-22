@@ -64,7 +64,10 @@ export const ComputeModuleOffset = {
     NOISE_OCTAVES: 52,
     NOISE_MULTIPLIER: 53,
     NOISE_SCALE: 54,
+    LIMIT_DRAG: 55,
     NOISE_PERM: 56,
+    LIMIT_DRAG_BY_SIZE: 57,
+    LIMIT_DRAG_BY_VELOCITY: 58,
     FORCE_SPACE: 59,
     VELOCITY_SPACE: 60,
     LIMIT_SPACE: 61,
@@ -175,6 +178,8 @@ export function compileParticleComputeModules (
     moduleData[offsets.VELOCITY_SPACE] = velocity?.space ?? ParticleSpace.Local;
     moduleData[offsets.LIMIT_SPACE] = limit?.space ?? ParticleSpace.Local;
     moduleData[offsets.LIMIT_AXES] = limit?.separateAxes ? 1 : 0;
+    moduleData[offsets.LIMIT_DRAG_BY_SIZE] = limit?.multiplyDragByParticleSize ? 1 : 0;
+    moduleData[offsets.LIMIT_DRAG_BY_VELOCITY] = limit?.multiplyDragByParticleVelocity ? 1 : 0;
     moduleData[offsets.ROTATION_AXES] = rotation?.separateAxes ? 1 : 0;
     moduleData[offsets.DAMPEN] = floatWord(limit?.dampen ?? 0);
     moduleData[offsets.TILES_X] = texture ? effectiveTileCount(texture.numTilesX, options.tileScale) : 1;
@@ -204,6 +209,7 @@ export function compileParticleComputeModules (
     scalar(offsets.LIMIT_X, limit?.separateAxes ? limit.limitX : undefined);
     scalar(offsets.LIMIT_Y, limit?.separateAxes ? limit.limitY : undefined);
     scalar(offsets.LIMIT_Z, limit?.separateAxes ? limit.limitZ : undefined);
+    scalar(offsets.LIMIT_DRAG, limit?.drag);
     scalar(offsets.ROTATION_X, rotation?.separateAxes ? rotation.x : undefined);
     scalar(offsets.ROTATION_Y, rotation?.separateAxes ? rotation.y : undefined);
     scalar(offsets.ROTATION_Z, rotation?.z);

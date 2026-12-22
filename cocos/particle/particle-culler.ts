@@ -22,10 +22,10 @@
  THE SOFTWARE.
 */
 
-import { IParticleModule, Particle, PARTICLE_MODULE_ORDER } from './particle';
+import { IParticleModule, Particle, PARTICLE_MODULE_NAME, PARTICLE_MODULE_ORDER } from './particle';
 import { Node } from '../scene-graph/node';
 import { TransformBit } from '../scene-graph/node-enum';
-import { ParticleSpace } from './enum';
+import { ParticleSimulationBackend, ParticleSpace } from './enum';
 import { approx, EPSILON, geometry, Mat4, pseudoRandom, Quat, randomRangeInt, Vec3, Vec4, bits } from '../core';
 import { isCurveTwoValues, particleEmitZAxis } from './particle-general-function';
 import { getParticleMeshExtent, getParticlePadding, includeParticlePlaneProjection } from './particle-bounds';
@@ -33,6 +33,9 @@ import type { ParticleSystem } from './particle-system';
 import { director } from '../game/director';
 import type { PhysicsSystem } from '../physics/framework/physics-system';
 import { NoiseModule } from './animator/noise-module';
+
+const MAX_TOTAL_STEPS = 16000;
+const SAMPLE_RATE = 60;
 
 const _nodeMat = new Mat4();
 const _nodeParentInv = new Mat4();
@@ -110,9 +113,11 @@ export class ParticleCuller {
     private _initModuleList (): void {
         this._updateList.clear();
         this._animateList.clear();
+        const backend = this._particleSystem.renderer.activeSimulationBackend;
         _animModule.forEach((val: string): void => {
-            if ((val === '_forceFieldModule' || val === '_noiseModule' || val === '_limitVelocityOvertimeModule')
-                && this._particleSystem.renderer.useGPU) return;
+            if (val === '_forceFieldModule' && backend !== ParticleSimulationBackend.CPU) return;
+            if ((val === '_noiseModule' || val === '_limitVelocityOvertimeModule')
+                && backend === ParticleSimulationBackend.AnalyticGPU) return;
             const pm = this._particleSystem[val] as IParticleModule;
             if (pm && pm.enable) {
                 if (pm.needUpdate) {
@@ -215,8 +220,13 @@ export class ParticleCuller {
             break;
         }
 
-        const cpu = !ps.renderer.useGPU;
-        if (cpu) this._updateList.forEach((module) => module.update(ps.simulationSpace, _nodeMat));
+        const backend = ps.renderer.activeSimulationBackend;
+        const cpu = backend === ParticleSimulationBackend.CPU;
+        const integrate = cpu || backend === ParticleSimulationBackend.ComputeGPU;
+        if (integrate) {
+            this._updateList.forEach((module) => module.update(ps.simulationSpace, _nodeMat));
+        }
+
         const collision = ps.collisionModule;
         const local = ps.simulationSpace !== ParticleSpace.World;
         const collide = cpu && step > 0 && collision.enable && (collision.usePlane || collision.useColliders)
@@ -274,7 +284,7 @@ export class ParticleCuller {
             if (collide) _start.set(p.position);
 
             this._runAnimateList.forEach((value: IParticleModule): void => {
-                if (cpu && dt === 0 && value.name !== 'sizeModule') return;
+                if (integrate && dt === 0 && value.name !== PARTICLE_MODULE_NAME.SIZE) return;
                 if (value instanceof NoiseModule) {
                     value.animate(p, dt, ps.time + (p.startLifetime - p.remainingLifetime));
                 } else {
@@ -321,17 +331,36 @@ export class ParticleCuller {
     private _calculatePositions (ancestors: Set<ParticleSystem>, eventMin?: Vec3, eventMax?: Vec3): void {
         this.clear();
         this._initModuleList();
-        this._emit(this._particleSystem.capacity, 0, this._particlesAll);
+        const ps = this._particleSystem;
+        const backend = ps.renderer.activeSimulationBackend;
+        const cpu = backend === ParticleSimulationBackend.CPU;
+        const compute = backend === ParticleSimulationBackend.ComputeGPU;
+        const multiStep = (cpu && (ps.collisionModule.enable || this._runAnimateList.length > 0 || !ps.gravityModifier.isZero()))
+            || (compute && (!ps.gravityModifier.isZero() || this._animateList.has(PARTICLE_MODULE_NAME.FORCE)
+                || this._animateList.has(PARTICLE_MODULE_NAME.VELOCITY) || this._animateList.has(PARTICLE_MODULE_NAME.LIMIT)
+                || this._animateList.has(PARTICLE_MODULE_NAME.NOISE) || this._animateList.has(PARTICLE_MODULE_NAME.SIZE)));
+        let samples = compute ? Math.min(ps.capacity, 1024) : ps.capacity;
+        if (compute && multiStep) {
+            // Reduce the number of trajectories, not the integration rate. Drag is sensitive to the step size.
+            const time = (ps.time % ps.duration) / ps.duration;
+            const lifetime = Math.max(ps.startLifetime.evaluate(time, 0), ps.startLifetime.evaluate(time, 1));
+            const maxSteps = Number.isFinite(lifetime) ? Math.max(1, Math.ceil(lifetime * SAMPLE_RATE)) : MAX_TOTAL_STEPS;
+            samples = Math.min(samples, 128, Math.max(1, Math.floor(MAX_TOTAL_STEPS / maxSteps)));
+        }
+
+        this._emit(samples, 0, this._particlesAll);
+
         const rand = isCurveTwoValues(this._particleSystem.startLifetime) ? pseudoRandom(randomRangeInt(0, bits.INT_MAX)) : 0;
         this._resetBounds();
         this._updateParticles(0, this._particlesAll);
-        const ps = this._particleSystem;
-        if (!ps.renderer.useGPU && (ps.collisionModule.enable || this._runAnimateList.length || !ps.gravityModifier.isZero())) {
+        if (multiStep) {
             // Spatial forces depend on the path, not just the emitter position. Sample the
             // whole lifetime, including intermediate extrema and each particle's own lifetime.
             let alive = this._particlesAll.filter((p): boolean => p.remainingLifetime > 0 && Number.isFinite(p.remainingLifetime));
-            while (alive.length > 0) {
-                this._updateParticles(1 / 60, alive, true);
+            let remainingSteps = compute ? MAX_TOTAL_STEPS : Infinity;
+            while (alive.length > 0 && remainingSteps >= alive.length) {
+                remainingSteps -= alive.length;
+                this._updateParticles(1 / SAMPLE_RATE, alive, true);
                 alive = alive.filter((p): boolean => p.remainingLifetime > 0);
             }
         } else {
@@ -350,14 +379,14 @@ export class ParticleCuller {
             this.minPos.add(_minEventOffset);
             this.maxPos.add(_maxEventOffset);
         }
-        if (ancestors.size && !ps.renderer.useGPU && (ps._forceFieldModule?.enable || ps.collisionModule.enable)) {
+        if (ancestors.size && cpu && (ps._forceFieldModule?.enable || ps.collisionModule.enable)) {
             // The parent may trigger this system anywhere in its envelope.
             const lifetime = this._particlesAll.reduce((max, p) => Math.max(max, p.startLifetime), Math.max(0, ps.startLifetime.getMax()));
             const padding = getParticlePadding(new Vec3(), lifetime, ps.getParticleWorldMatrix(_nodeMat), ps);
             this.minPos.subtract(padding);
             this.maxPos.add(padding);
         }
-        if (!ps.renderer.useGPU && ps.subEmitters.length) {
+        if (cpu && ps.subEmitters.length) {
             // Each child can start anywhere in the parent's sampled envelope.
             // Combine sibling envelopes independently, relative to their own emitter origins.
             const parentMin = this.minPos.clone();
@@ -367,7 +396,8 @@ export class ParticleCuller {
             for (const entry of ps.subEmitters) {
                 // ParticleSystem imports this culler. Resolve the registered type without a runtime import cycle.
                 const target = entry?.emitter?.getComponent<ParticleSystem>('cc.ParticleSystem');
-                if (!target?.processor || target.renderer.useGPU || !(entry.count >= 1) || !(entry.triggerProbability > 0)
+                if (!target?.processor || target.renderer.activeSimulationBackend !== ParticleSimulationBackend.CPU
+                    || !(entry.count >= 1) || !(entry.triggerProbability > 0)
                     || ancestors.has(target) || sampled.has(target)) continue;
                 sampled.add(target);
                 const child = new ParticleCuller(target);

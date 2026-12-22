@@ -35,7 +35,7 @@ void ccInitializeParticleModules(inout ParticleState p, uint handle, float loopD
 
     uint firstAxis = ccParamU(PARTICLE_MODULE_START_ROTATION_3D) != 0u ? 0u : 2u;
     vec3 startEuler = ccCurveAxes(PARTICLE_MODULE_START_ROTATION_X, loopDelta, vec3(randomRatio), firstAxis, 3u);
-    p.rotation = vec4(startEuler, 0.0);
+    p.rotation = vec4(startEuler, 1.0);
     p.startRotation = vec4(0.0, 0.0, 0.0, 1.0);
     p.deltaRotation = vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -168,6 +168,7 @@ void ccApplyParticleModules(inout ParticleState p, uint handle, uint flags, floa
         p.renderVelocity.xyz = p.velocityLife.xyz;
     }
 
+    float velocityMultiplier = 1.0;
     if ((flags & PARTICLE_MODULE_FLAG_VELOCITY) != 0u) {
         vec3 animated = ccCurveAxes(PARTICLE_MODULE_VELOCITY_X, t, vec3(
             ccParticlePseudoRandom(seed ^ PARTICLE_VELOCITY_X_RANDOM_SEED_OFFSET),
@@ -177,12 +178,17 @@ void ccApplyParticleModules(inout ParticleState p, uint handle, uint flags, floa
         if (ccParamU(PARTICLE_MODULE_VELOCITY_SPACE) != outputInfo.z) {
             rotateVecFromQuat(animated, spaceRotation);
         }
-        p.renderVelocity.xyz = (p.velocityLife.xyz + animated) * ccCurve(PARTICLE_MODULE_SPEED, t, ccParticlePseudoRandom(seed + PARTICLE_VELOCITY_X_RANDOM_SEED_OFFSET));
+        velocityMultiplier = ccCurve(PARTICLE_MODULE_SPEED, t, ccParticlePseudoRandom(seed + PARTICLE_VELOCITY_X_RANDOM_SEED_OFFSET));
+        // VelocityOvertime resamples the curve each step. Preserve drag only across consecutive samples.
+        p.renderVelocity.xyz = (p.velocityLife.xyz + animated * p.rotation.w) * velocityMultiplier;
+    } else {
+        p.rotation.w = 1.0;
     }
 
     if ((flags & PARTICLE_MODULE_FLAG_LIMIT) != 0u) {
         float randomRatio = ccParticlePseudoRandom(seed + PARTICLE_LIMIT_RANDOM_SEED_OFFSET);
         float dampen = ccParam(PARTICLE_MODULE_DAMPEN);
+        vec3 beforeLimit = p.renderVelocity.xyz;
         if (ccParamU(PARTICLE_MODULE_LIMIT_AXES) != 0u) {
             bool transformLimit = ccParamU(PARTICLE_MODULE_LIMIT_SPACE) != outputInfo.z;
             if (transformLimit) {
@@ -204,7 +210,30 @@ void ccApplyParticleModules(inout ParticleState p, uint handle, uint flags, floa
                 p.renderVelocity.xyz = p.renderVelocity.xyz / speed * ccDampen(speed, ccCurve(PARTICLE_MODULE_LIMIT, t, randomRatio), dampen);
             }
         }
-        p.velocityLife.xyz = p.renderVelocity.xyz;
+
+        // Match Particle.setEffectiveVelocity without accumulating the animated sample.
+        if (velocityMultiplier != 0.0) {
+            p.velocityLife.xyz += (p.renderVelocity.xyz - beforeLimit) / velocityMultiplier;
+
+            float drag = ccCurve(PARTICLE_MODULE_LIMIT_DRAG, t, randomRatio) * dt;
+            if (drag > 0.0) {
+                if (ccParamU(PARTICLE_MODULE_LIMIT_DRAG_BY_SIZE) != 0u) {
+                    vec3 size = abs(p.size.xyz);
+                    drag *= max(max(size.x, size.y), renderMode == PARTICLE_RENDER_MODE_MESH ? size.z : 0.0);
+                }
+
+                float factor = ccParamU(PARTICLE_MODULE_LIMIT_DRAG_BY_VELOCITY) != 0u
+                    ? 1.0 / (1.0 + drag * length(p.renderVelocity.xyz))
+                    : exp(-drag);
+                p.velocityLife.xyz *= factor;
+                p.renderVelocity.xyz *= factor;
+
+                // rotation.w stores accumulated drag for VelocityOvertime.
+                if ((flags & PARTICLE_MODULE_FLAG_VELOCITY) != 0u) {
+                    p.rotation.w *= factor;
+                }
+            }
+        }
     }
 
     if ((flags & PARTICLE_MODULE_FLAG_ROTATION) != 0u) {

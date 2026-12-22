@@ -257,11 +257,12 @@ void main() {
         if (p.positionLife.w >= 0.0) {
             uint flags = ccParamU(PARTICLE_MODULE_FLAGS);
             uint previousFlags = p.colorSeedFlags.w;
+            float previousDragScale = p.rotation.w;
             ccApplyParticleModules(p, h, flags, gravityDt.w, timeInfo.x, simMeta.x, gravityDt.xyz);
             p.positionLife.xyz += p.renderVelocity.xyz * gravityDt.w;
 
-            // Limit copies the final velocity back to velocityLife. Only Velocity alone needs a separate stored value.
-            bool separateVelocity = (flags & (PARTICLE_MODULE_FLAG_VELOCITY | PARTICLE_MODULE_FLAG_LIMIT)) == PARTICLE_MODULE_FLAG_VELOCITY;
+            // Animated velocity remains separate from the base velocity even after limiting.
+            bool separateVelocity = (flags & PARTICLE_MODULE_FLAG_VELOCITY) != 0u;
             if (separateVelocity) {
                 p.colorSeedFlags.w |= PARTICLE_STATE_FLAG_SEPARATE_VELOCITY;
             } else {
@@ -293,6 +294,8 @@ void main() {
                     if ((previousFlags & PARTICLE_STATE_FLAG_ROTATION_INITIALIZED) == 0u) {
                         states[h].startRotation = p.startRotation;
                     }
+                } else if (p.rotation.w != previousDragScale) {
+                    states[h].rotation.w = p.rotation.w;
                 }
                 if (p.colorSeedFlags.w != previousFlags) {
                     states[h].colorSeedFlags.w = p.colorSeedFlags.w;

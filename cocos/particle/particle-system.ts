@@ -833,10 +833,14 @@ export class ParticleSystem extends ModelRenderer {
         this._syncTrailModule();
     }
 
+    private get _supportsTrails (): boolean {
+        return this.renderer.activeSimulationBackend === ParticleSimulationBackend.CPU;
+    }
+
     private _syncTrailModule (): void {
         const trail = this._trailModule;
         if (!this.processor || !trail?.enable) return;
-        if (this.renderer.useGPU) {
+        if (!this._supportsTrails) {
             trail._detachFromScene();
             return;
         }
@@ -848,7 +852,7 @@ export class ParticleSystem extends ModelRenderer {
     /** @engineInternal */
     public _getTrailRenderScene (trail: TrailModule): RenderScene | null {
         if (trail !== this._trailModule || !this.enabledInHierarchy || this._isCulled
-            || !this.processor || this.renderer.useGPU) return null;
+            || !this.processor || !this._supportsTrails) return null;
         return this._getRenderScene();
     }
 
@@ -997,7 +1001,7 @@ export class ParticleSystem extends ModelRenderer {
         if (this.processor.model) {
             this._models.push(this.processor.model);
         }
-        if (this._trailModule?.enable && !this.renderer.useGPU && this._trailModule.getModel()) {
+        if (this._trailModule?.enable && this._supportsTrails && this._trailModule.getModel()) {
             this._models.push(this._trailModule.getModel()!);
         }
         return this._models;
@@ -1006,7 +1010,7 @@ export class ParticleSystem extends ModelRenderer {
     protected _attachToScene (): void {
         if (!this.processor) return;
         this.processor.attachToScene();
-        if (this._trailModule?.enable && !this.renderer.useGPU) {
+        if (this._trailModule?.enable && this._supportsTrails) {
             this._trailModule._attachToScene();
         }
     }
@@ -1245,7 +1249,9 @@ export class ParticleSystem extends ModelRenderer {
             this.play();
         }
         this.processor.onEnable();
-        if (this._trailModule?.enable && !this.renderer.useGPU) this._trailModule.onEnable();
+        if (this._trailModule?.enable && this._supportsTrails) {
+            this._trailModule.onEnable();
+        }
     }
 
     protected onDisable (): void {
@@ -1405,7 +1411,7 @@ export class ParticleSystem extends ModelRenderer {
             }
         }
 
-        if (thisTrailModule?.enable && !thisTrailModule.inited && !self.renderer.useGPU) {
+        if (thisTrailModule?.enable && !thisTrailModule.inited && self._supportsTrails) {
             self._syncTrailModule();
         }
 
@@ -1432,7 +1438,7 @@ export class ParticleSystem extends ModelRenderer {
                     if (!thisProcessor.getModel()?.scene) {
                         thisProcessor.attachToScene();
                     }
-                    if (thisTrailModule?.enable && !self.renderer.useGPU && !thisTrailModule.getModel()?.scene) {
+                    if (thisTrailModule?.enable && self._supportsTrails && !thisTrailModule.getModel()?.scene) {
                         thisTrailModule._attachToScene();
                     }
                     self._needAttach = false;
@@ -1464,11 +1470,11 @@ export class ParticleSystem extends ModelRenderer {
             self._needAttach = true;
         }
 
-        if (self._isPlaying) {
+        if (self._isPlaying || (self._isPaused && thisProcessor.supportsBatchEmission)) {
             thisProcessor.updateRenderData();
             thisProcessor.beforeRender();
         }
-        if ((self._isPlaying || self._isPaused) && thisTrailModule?.enable) {
+        if ((self._isPlaying || self._isPaused) && thisTrailModule?.enable && self._supportsTrails) {
             thisTrailModule.beforeRender();
         }
     }
@@ -1605,7 +1611,7 @@ export class ParticleSystem extends ModelRenderer {
 
     // initialize particle system as though it had already completed a full cycle.
     private _prewarmSystem (): void {
-        if (this._trailModule?.enable && !this._trailModule.inited && !this.renderer.useGPU) this._syncTrailModule();
+        if (this._trailModule?.enable && !this._trailModule.inited && this._supportsTrails) this._syncTrailModule();
         this.startDelay.mode = Mode.Constant; // clear startDelay.
         this.startDelay.constant = 0;
         const dt = 1.0; // should use varying value?
@@ -1683,7 +1689,8 @@ export class ParticleSystem extends ModelRenderer {
      * Custom collision handlers can dispatch SubEmitterEvent.Collision here.
      */
     public triggerSubEmitters (event: SubEmitterEvent, position: Vec3, worldSpace = false): void {
-        if (!this.subEmitters.length || this._dispatchingSubEmitters || this.renderer.useGPU) return;
+        if (!this.subEmitters.length || this._dispatchingSubEmitters
+            || this.renderer.activeSimulationBackend !== ParticleSimulationBackend.CPU) return;
         this._dispatchingSubEmitters = true;
         try {
             const origin = this._eventOrigin;
@@ -1695,7 +1702,8 @@ export class ParticleSystem extends ModelRenderer {
             for (const entry of this.subEmitters) {
                 if (entry?.event !== event || !(entry.count >= 1) || !entry.emitter?.isValid) continue;
                 const target = entry.emitter.getComponent(ParticleSystem);
-                if (!target?.enabledInHierarchy || !target.processor || target.renderer.useGPU
+                if (!target?.enabledInHierarchy || !target.processor
+                    || target.renderer.activeSimulationBackend !== ParticleSimulationBackend.CPU
                     || target._dispatchingSubEmitters || target._isPaused) continue;
                 if (!(entry.triggerProbability > 0) || (entry.triggerProbability < 1 && random() >= entry.triggerProbability)) continue;
                 if (!target._isPlaying) {

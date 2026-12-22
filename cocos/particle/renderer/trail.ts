@@ -32,7 +32,7 @@ import { Color, Mat4, toRadian, Vec3, Pool, warnID } from '../../core';
 import { scene } from '../../render-scene';
 import CurveRange from '../animator/curve-range';
 import GradientRange from '../animator/gradient-range';
-import { ParticleSpace, ParticleTextureMode, ParticleTrailMode } from '../enum';
+import { ParticleSimulationBackend, ParticleSpace, ParticleTextureMode, ParticleTrailMode } from '../enum';
 import { Particle } from '../particle';
 import { TransformBit } from '../../scene-graph/node-enum';
 import type { ParticleSystem } from '../particle-system';
@@ -418,7 +418,7 @@ export default class TrailModule {
     /** @engineInternal */
     public _initModel (): void {
         const ps = this._particleSystem;
-        if (!ps?.processor || ps._trailModule !== this || ps.renderer.useGPU) return;
+        if (!ps?.processor || ps._trailModule !== this || ps.renderer.activeSimulationBackend !== ParticleSimulationBackend.CPU) return;
         ps.processor.updateTrailMaterial();
         if (this._trailModel) return;
         const root = director.root!;
@@ -471,6 +471,7 @@ export default class TrailModule {
             this._trailSegments.destroy();
             this._trailSegments = null;
         }
+        this._inited = false;
     }
 
     public play (): void {

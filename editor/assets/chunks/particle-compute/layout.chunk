@@ -52,7 +52,10 @@ const uint PARTICLE_MODULE_NOISE_FREQUENCY = 51u;
 const uint PARTICLE_MODULE_NOISE_OCTAVES = 52u;
 const uint PARTICLE_MODULE_NOISE_MULTIPLIER = 53u;
 const uint PARTICLE_MODULE_NOISE_SCALE = 54u;
+const uint PARTICLE_MODULE_LIMIT_DRAG = 55u;
 const uint PARTICLE_MODULE_NOISE_PERM = 56u;
+const uint PARTICLE_MODULE_LIMIT_DRAG_BY_SIZE = 57u;
+const uint PARTICLE_MODULE_LIMIT_DRAG_BY_VELOCITY = 58u;
 const uint PARTICLE_MODULE_FORCE_SPACE = 59u;
 const uint PARTICLE_MODULE_VELOCITY_SPACE = 60u;
 const uint PARTICLE_MODULE_LIMIT_SPACE = 61u;
@@ -228,6 +231,6 @@ struct ParticleState {
     vec4 size;
     vec4 startRotation;  // quaternion after render-mode filtering
     vec4 deltaRotation;  // accumulated quaternion (CPU localMat equivalent)
-    vec4 rotation;       // CPU rendering encoding: Euler or quat.xyz (+10 for negative w)
+    vec4 rotation;       // xyz: Euler or quat.xyz (+10 for negative w), w: accumulated drag on animated velocity
     uvec4 colorSeedFlags; // start RGBA8, current RGBA8, seed, state flags
 };
