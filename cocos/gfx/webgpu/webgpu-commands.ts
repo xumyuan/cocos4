@@ -643,16 +643,25 @@ export function WebGPUCmdFuncUpdateBuffer (
         }
         if (size === 0) return;
 
-        let bytes = ArrayBuffer.isView(buffer)
+        const bytes = ArrayBuffer.isView(buffer)
             ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
             : new Uint8Array(buffer as ArrayBuffer);
-        if (bytes.byteLength < size) {
-            const padded = new Uint8Array(size);
-            padded.set(bytes);
-            bytes = padded;
-        }
+        const nativeDevice = device.nativeDevice!;
+        const stagingBuffer = nativeDevice.createBuffer({
+            label: `staging buffer ${size}`,
+            size,
+            usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+            mappedAtCreation: true,
+        });
+        const mappedRange = stagingBuffer.getMappedRange();
+        new Uint8Array(mappedRange).set(bytes.subarray(0, size));
+        stagingBuffer.unmap();
 
-        device.nativeDevice!.queue.writeBuffer(gpuBuffer.gpuBuffer!, offset, bytes, 0, size);
+        const commandEncoder = nativeDevice.createCommandEncoder();
+        commandEncoder.copyBufferToBuffer(stagingBuffer, 0, gpuBuffer.gpuBuffer!, offset, size);
+        const commandBuffer = commandEncoder.finish();
+        nativeDevice.queue.submit([commandBuffer]);
+        stagingBuffer.destroy();
     }
 }
 
