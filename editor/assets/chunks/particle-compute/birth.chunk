@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Xiamen Yaji Software Co., Ltd.
 #include <common/common-define>
+#include <common/math/transform>
 
 float birthRead(uint base, uint offset) {
     return uintBitsToFloat(birthWords[base + offset]);
@@ -21,18 +22,6 @@ float birthRandom(inout uint seed) {
 vec3 birthNormal(vec3 v) {
     float n = length(v);
     return n > 0.0 ? v / n : vec3(0.0);
-}
-
-vec3 birthToEuler(vec4 q) {
-    float t = q.x * q.y + q.z * q.w;
-    if (t > 0.499999) return vec3(0.0, 2.0 * atan(q.x, q.w), HALF_PI);
-    if (t < -0.499999) return vec3(0.0, -2.0 * atan(q.x, q.w), -HALF_PI);
-
-    return vec3(
-        atan(2.0 * q.x * q.w - 2.0 * q.y * q.z, 1.0 - 2.0 * q.x * q.x - 2.0 * q.z * q.z),
-        atan(2.0 * q.y * q.w - 2.0 * q.x * q.z, 1.0 - 2.0 * q.y * q.y - 2.0 * q.z * q.z),
-        asin(clamp(2.0 * t, -1.0, 1.0))
-    );
 }
 
 vec4 birthAlign(vec3 d) {
@@ -143,7 +132,7 @@ ParticleState ccSpawnParticle(uint birthBase, uint randomKey, uint handle, float
     ccInitializeParticleModules(p, handle, time, initialRand);
 
     if (shaped && birthRead(birthBase, PARTICLE_BIRTH_ALIGN_TO_DIRECTION) > 0.5 && dot(dir, dir) > 0.0) {
-        vec3 e = birthToEuler(normalize(quatMultiply(birthAlign(dir), quaternionFromEuler(p.rotation.xyz))));
+        vec3 e = quatToEuler(normalize(quatMultiply(birthAlign(dir), quaternionFromEuler(p.rotation.xyz))));
         p.rotation = vec4(e, 0.0);
     }
 

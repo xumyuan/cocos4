@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 Xiamen Yaji Software Co., Ltd. */
 
 import { cclegacy } from '../../core';
+import { director, DirectorEvent } from '../../game/director';
 import {
     AccessFlagBit, BufferInfo, BufferUsageBit, DescriptorSetInfo, Device, DispatchInfo, GeneralBarrierInfo, MemoryUsageBit, PipelineState,
 } from '../../gfx';
@@ -105,7 +106,6 @@ interface DeviceComputeBatch {
 
 const deviceBatches = new WeakMap<Device, DeviceComputeBatch>();
 const pendingDevices = new Set<Device>();
-let hookedDirector: unknown = null;
 let inDirectorFrame = false;
 
 function getBatch (device: Device): DeviceComputeBatch {
@@ -220,26 +220,17 @@ function recordParticlePasses (cmd: CommandBuffer, context: ComputeContext, pass
     }
 }
 
-function ensureFrameHooks (): void {
-    const director = cclegacy.director;
-    const Director = cclegacy.Director;
-    if (!director || !Director || hookedDirector === director) return;
-
-    hookedDirector = director;
-    const finish = (): void => {
-        inDirectorFrame = false;
-        flushParticleComputeCommands();
-    };
-    director.on(Director.EVENT_BEGIN_FRAME, () => {
-        inDirectorFrame = true;
-    });
-    // Submit all emitters before the first draw. Frames without cameras still drain at END_FRAME.
-    director.on(Director.EVENT_BEFORE_RENDER, finish);
-    director.on(Director.EVENT_END_FRAME, finish);
-    director.on(Director.EVENT_RESET, finish);
-}
-
-ensureFrameHooks();
+const finishFrame = (): void => {
+    inDirectorFrame = false;
+    flushParticleComputeCommands();
+};
+director.on(DirectorEvent.BEGIN_FRAME, () => {
+    inDirectorFrame = true;
+});
+// Submit all emitters before the first draw. Frames without cameras still drain at END_FRAME.
+director.on(DirectorEvent.BEFORE_RENDER, finishFrame);
+director.on(DirectorEvent.END_FRAME, finishFrame);
+director.on(DirectorEvent.RESET, finishFrame);
 
 export function prepareParticleComputeWrite (device: Device, group: Buffer, owner: object): void {
     const batch = deviceBatches.get(device);
@@ -249,7 +240,6 @@ export function prepareParticleComputeWrite (device: Device, group: Buffer, owne
 }
 
 export function afterParticleComputeSubmit (device: Device, group: Buffer, start: () => void, fail?: (error: unknown) => void): void {
-    ensureFrameHooks();
     const batch = deviceBatches.get(device);
     if (!batch?.passes.some((pass) => pass.group === group)) {
         start();
@@ -259,7 +249,6 @@ export function afterParticleComputeSubmit (device: Device, group: Buffer, start
 }
 
 export function readParticleComputeCount (device: Device, buffer: Buffer, offset: number, group: Buffer): Promise<ArrayBuffer> {
-    ensureFrameHooks();
     // If this pool has already been submitted, copy now before another tick can overwrite its count.
     if (!inDirectorFrame || !deviceBatches.get(device)?.passes.some((pass) => pass.group === group && pass.family === 'simulation')) {
         return device.readBuffer(buffer, offset, 4);
@@ -283,7 +272,6 @@ export function runParticleComputePass (
     owner: object | null,
     commands: readonly ComputeCommand[],
 ): void {
-    ensureFrameHooks();
     const batch = getBatch(device);
     batch.passes.push({ family, group, owner, commands });
     pendingDevices.add(device);

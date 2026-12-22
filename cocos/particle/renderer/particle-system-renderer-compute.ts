@@ -1,7 +1,8 @@
 /* Copyright (c) 2026 Xiamen Yaji Software Co., Ltd. */
 
 import { EDITOR_NOT_IN_PREVIEW } from 'internal:constants';
-import { cclegacy, Mat4, nextPow2, Quat, v3, Vec2, Vec3, Vec4, warn } from '../../core';
+import { Mat4, nextPow2, Quat, v3, Vec2, Vec3, Vec4, warn } from '../../core';
+import { director, DirectorEvent } from '../../game/director';
 import { Attribute, AttributeName, deviceManager, Format, FormatInfos } from '../../gfx';
 import { builtinResMgr } from '../../asset/asset-manager';
 import { Material, type Texture2D } from '../../asset/assets';
@@ -378,7 +379,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
     protected _initModel (): void {
         if (!this._model && this._particleSystem) {
             this._maxCapacity = Math.max(1, this._particleSystem.capacity);
-            this._model = cclegacy.director.root.createModel(ParticleComputeModel);
+            this._model = director.root!.createModel<ParticleComputeModel>(ParticleComputeModel);
             this._model!.setCapacity(Math.min(this._maxCapacity, INITIAL_CAPACITY));
             this._model!.visFlags = this._particleSystem.visibility;
         }
@@ -699,7 +700,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
                     this._mayHaveParticles = false;
                     const minimum = Math.min(this._maxCapacity, INITIAL_CAPACITY);
                     if (simulation.capacity > minimum && !this._particleSystem?.isEmitting) {
-                        cclegacy.director.once(cclegacy.Director.EVENT_END_FRAME, this._releaseDrainedPool, this);
+                        director.once(DirectorEvent.END_FRAME, this._releaseDrainedPool, this);
                     }
                 }
             } else if (tick > this._countTick || !this._countValid) {
@@ -774,7 +775,7 @@ export default class ParticleSystemRendererCompute extends ParticleSystemRendere
 
         this._disposed = true;
         this._lifetimeWindow.clear();
-        cclegacy.director.off(cclegacy.Director.EVENT_END_FRAME, this._releaseDrainedPool, this);
+        director.off(DirectorEvent.END_FRAME, this._releaseDrainedPool, this);
         this._inited = false;
         this._epoch++;
         this._births.length = 0;
