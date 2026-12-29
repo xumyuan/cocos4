@@ -6,6 +6,7 @@ import { ParticleAlignmentSpace, ParticleRenderMode, ParticleShapeType, Particle
 import RotationOvertimeModule from '../../cocos/particle/animator/rotation-overtime';
 import ShapeModule from '../../cocos/particle/emitter/shape-module';
 import ParticleSystemRendererCPU from '../../cocos/particle/renderer/particle-system-renderer-cpu';
+import ParticleSystemRendererCompute from '../../cocos/particle/renderer/particle-system-renderer-compute';
 import ParticleSystemRendererGPU from '../../cocos/particle/renderer/particle-system-renderer-gpu';
 import ParticleSystemRenderer from '../../cocos/particle/renderer/particle-system-renderer-data';
 import { ParticleSystemRendererBase } from '../../cocos/particle/renderer/particle-system-renderer-base';
@@ -50,7 +51,7 @@ function fixture() {
 }
 
 describe('AlignToDirection', () => {
-    describe.each([ParticleSystemRendererCPU, ParticleSystemRendererGPU])('mesh renderer %p', (Renderer) => {
+    describe.each([ParticleSystemRendererCPU, ParticleSystemRendererGPU, ParticleSystemRendererCompute])('mesh renderer %p', (Renderer) => {
         test.each([
             [ParticleSpace.Local, ParticleAlignmentSpace.Local],
             [ParticleSpace.Local, ParticleAlignmentSpace.World],
